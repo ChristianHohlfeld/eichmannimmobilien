@@ -444,6 +444,7 @@ export function coreHash(L) {
       reference: L.reference_number,
       facts: L.fact_rows.map((r) => [r.id, r.label, r.value]),
       sections: L.sections.map((s) => [s.id, s.title, s.html]),
+      texts: [L.description, L.location_description, L.additional_information],
       media: L.media.map((m) => [m.role, m.asset_key, m.caption]),
       extensions: L.extensions,
     })

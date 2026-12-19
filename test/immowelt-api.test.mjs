@@ -359,6 +359,9 @@ test("Abschnitte: fehlendes Info5 und vertauschte Info-IDs mappen Texte nach Tit
   assert.equal(L2.description, "Nur Objekt");
   assert.equal(L2.location_description, null, "fehlende Lagebeschreibung bleibt leer");
   assert.equal(L2.additional_information, "Hinweis inkl. Heizungsart");
+  const stale = { ...L2, description: "Balkon", location_description: "Hinweis inkl. Heizungsart", additional_information: "Balkon" };
+  stale.core_hash = coreHash(stale);
+  assert.notEqual(stale.core_hash, L2.core_hash, "korrigierte Textzuordnung ändert den Inhaltshash");
 });
 test("Lage: GeoDescription liefert den Stadtteil", () => {
   const o = offer("2k57b5v", { title: "3 Zimmer", price: 330000, area: 67, rooms: 3, city: "Konstanz", geoDescription: "Konstanz (Wollmatingen)" });
