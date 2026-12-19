@@ -1,0 +1,4 @@
+{
+  "_comment": "Freigabe unbekannter neuer Immowelt-GUIDs. Bereits veröffentlichte GUIDs und die einmalige Identitätsmigration brauchen keinen Eintrag. Eine GUID, die weder veröffentlicht noch hier eingetragen ist, wird nicht still veröffentlicht: der Lauf endet mit immowelt_review_required, der letzte vollständige Stand bleibt online. Eintrag erst nach Prüfung auf Immowelt.",
+  "offers": []
+}

@@ -242,8 +242,15 @@ export function normalizeListing(prop, expose, ctx) {
   if (!eGuid || eGuid !== prop.guid) throw problem("immowelt_identity_mismatch", "GUID im Exposé weicht von der Liste ab.");
   if (eOnline && eOnline !== prop.onlineId) throw problem("immowelt_identity_mismatch", "Online-ID im Exposé weicht von der Liste ab.");
   if (eId && eId !== prop.estateId) throw problem("immowelt_identity_mismatch", "Objekt-ID im Exposé weicht von der Liste ab.");
+  const expectedOwner = normalizeGuid(expectedOwnerGuid);
+  if (expectedOwnerGuid && !expectedOwner) {
+    throw problem("immowelt_config", "Anbieter-Kennung (IMMOWELT_PROFILE_GUID) fehlt oder ist ungültig.");
+  }
   const ownerGuid = normalizeGuid(attr(child(expose, "address"), "AdrGuid"));
-  if (expectedOwnerGuid && ownerGuid && ownerGuid !== normalizeGuid(expectedOwnerGuid)) {
+  if (expectedOwner && !ownerGuid) {
+    throw problem("immowelt_owner_missing", "Exposé ohne gültige Anbieter-Kennung (AdrGuid).");
+  }
+  if (expectedOwner && ownerGuid !== expectedOwner) {
     throw problem("immowelt_owner_mismatch", "Angebot gehört laut Exposé nicht zum Eichmann-Profil.");
   }
 
@@ -335,7 +342,9 @@ export function normalizeListing(prop, expose, ctx) {
   }
 
   const referenceItem = items.find((it) => /^(referen[cz]e?(number|nummer)?|objekt-?nr|estatenumber|objectnumber)$/i.test(it.id) || /^(referenz(nummer)?|objekt-?(nr\.?|nummer))$/i.test(it.title));
-  const sectionText = (re) => sections.find((s) => re.test(s.id || "") || re.test(s.title || ""))?.text || null;
+  // Legacy text fields follow Immowelt section titles, never positional Info1..Info5 ids.
+  // A missing section stays missing; it is never filled from a neighbouring section.
+  const sectionTextByTitle = (re) => sections.find((s) => re.test(String(s.title || "").trim()))?.text || null;
 
   const { images, duplicates, declared } = readImages(expose);
   const extensions = {};
@@ -394,9 +403,9 @@ export function normalizeListing(prop, expose, ctx) {
     facts,
     sections,
     // legacy text fields, derived 1:1 from the sections for readers that still expect them
-    description: sectionText(/^(info1|objektbeschreibung)$/i) ?? sections[0]?.text ?? null,
-    location_description: sectionText(/^(info3|lagebeschreibung|lage)$/i),
-    additional_information: sectionText(/^(info2|sonstiges)$/i),
+    description: sectionTextByTitle(/^objektbeschreibung$/i),
+    location_description: sectionTextByTitle(/^lagebeschreibung$/i),
+    additional_information: sectionTextByTitle(/^sonstiges$/i),
     amenities: [],
     media: images,
     documents,
@@ -475,6 +484,7 @@ export function buildSnapshot({ inventories, exposes, fetchedAt, config }) {
     total_count: listings.length,
     reported_total_counts: inventories.map((i) => ({ geo_id: i.geoId, total_count: i.totalCount, pages: i.pages.length, ...(i.homepageOnly ? { api_total: i.apiTotal, homepage_only: i.homepageOnly.length } : {}), ...(i.byGuid ? { list_total: i.listTotal, by_guid: i.byGuid.length } : {}) })),
     homepage_only_hidden: inventories.flatMap((i) => i.homepageOnly || []),
+    homepage_only_excluded: inventories.flatMap((i) => i.homepageOnlyExcluded || []),
     fetched_by_guid: inventories.flatMap((i) => i.byGuid || []),
     address_mode: config.addressMode,
     listings,

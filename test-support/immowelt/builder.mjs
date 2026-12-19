@@ -15,6 +15,15 @@ const uuid = (seed) => {
 
 export const PROFILE_GUID = "3b18336c6a2e401da38e9cc20268270d";
 
+function defaultCreateDate(onlineId) {
+  const n = parseInt(createHash("sha256").update(`date:${onlineId}`).digest("hex").slice(0, 6), 16);
+  const day = String((n % 27) + 1).padStart(2, "0");
+  const month = String((Math.floor(n / 27) % 12) + 1).padStart(2, "0");
+  const hour = String(n % 24).padStart(2, "0");
+  const minute = String(Math.floor(n / 24) % 60).padStart(2, "0");
+  return `${day}.${month}.2026 ${hour}:${minute}:00`;
+}
+
 function offer(onlineId, o) {
   const guid = o.guid || hex(`guid:${onlineId}`);
   const images = o.images ?? 4;
@@ -33,13 +42,15 @@ function offer(onlineId, o) {
     city: o.city || "Konstanz",
     street: o.street || "Fixturestraße 1",
     reference: o.reference || null,
-    createDate: o.createDate || null,
+    createDate: o.createDate === undefined ? defaultCreateDate(onlineId) : o.createDate,
+    geoDescription: o.geoDescription || null,
     items: o.items || [],
     info1: o.info1 ?? `Fixture-Objektbeschreibung ${onlineId}, Absatz eins.<br/>Zweite Zeile.<br/><br/>Absatz zwei.`,
     info2: o.info2 ?? `Fixture-Sonstiges ${onlineId}.`,
     info3: o.info3 ?? `Fixture-Lagebeschreibung ${onlineId}.`,
+    sections: o.sections || null,
     images: Array.from({ length: images }, (_, i) => ({ asset: uuid(`asset:${onlineId}:${i}`), variant: uuid(`variant:${onlineId}:${i}`), floorplan: Boolean(o.floorplans && i >= images - o.floorplans) })),
-    ownerGuid: o.ownerGuid || PROFILE_GUID,
+    ownerGuid: o.ownerGuid === undefined ? PROFILE_GUID : o.ownerGuid,
   };
 }
 
@@ -58,6 +69,27 @@ export function realInventory() {
     offer("2zbf747", { guid: "7BFF84E78370471DB3595319C8DF10EF", title: "4 Zimmer Wohnung B9 / Haus B", price: null, area: 93.22, rooms: 4, reference: "B9" }),
   ];
 }
+
+/** The three offers Immowelt previously kept out of every list (now delivered by GetListWithSortV2). */
+export function previouslyUnlisted() {
+  return [
+    offer("2sw6g58", { guid: "C6B1D8204E82416D95AD22472A129955", title: "KfW-55 Sonnige 1 Zimmerwohnung Neubau Konstanz (Königsbau)", price: 199000, area: 26, rooms: 1, zip: "78464" }),
+    offer("2pj3j5e", { guid: "32A8908EC8E04944B44FF203CCDAA8A9", category: "Mehrfamilienhaus", title: "Ein Dreifamillienhaus in wunderschöner, grüner Lage", price: 1250000, area: 270, rooms: 11 }),
+    offer("2nyac5n", { guid: "6FD6062E32F44F02AF80D854BD090279", title: "2 1/2 Zimmer Penthouse Wohnung", price: 380000, area: 75, rooms: 2 }),
+  ];
+}
+
+/**
+ * Live public inventory after GetListWithSortV2 (19.12.2026): the 11 listings Immowelt still
+ * serves. Homepage-only objects are absent; the three previously unlisted offers are included.
+ */
+export function liveInventory() {
+  const hidden = new Set(["2ql2c52", "2gwzk5x", "2el575c"]);
+  return [...realInventory().filter((o) => !hidden.has(o.onlineId)), ...previouslyUnlisted()].map((o, i) => ({
+    ...o,
+    createDate: `${String(28 - i).padStart(2, "0")}.11.2026 12:00:00`,
+  }));
+}
 export { offer };
 
 const de = (n, digits = 2) => new Intl.NumberFormat("de-DE", { minimumFractionDigits: digits, maximumFractionDigits: digits }).format(n);
@@ -65,7 +97,7 @@ export const imageUrl = (img, size) => `https://ms.immowelt.org/${img.asset}/${i
 
 export function listProperty(o) {
   const price = o.price == null ? `<Price Complete="0.0000">auf Anfrage</Price>` : `<Price Complete="${o.price.toFixed(4)}">${x(de(o.price, 0))} €</Price>`;
-  return `<EstateProperty id="${o.estateId}" guid="${o.guid}" onlineID="${o.onlineId}"${o.createDate ? ` CreateDate="${o.createDate}"` : ""}>
+  return `<EstateProperty id="${o.estateId}" guid="${o.guid}" onlineID="${o.onlineId}"${o.createDate ? ` CreateDate="${o.createDate}"` : ""}${o.geoDescription ? ` GeoDescription="${x(o.geoDescription)}"` : ""}>
   <Category saleRentID="${o.salesType}">${x(o.category)}</Category>
   <Description>${x(o.title)}</Description>
   ${price}
@@ -81,11 +113,11 @@ export function listProperty(o) {
 export function listEnvelope({ status = "OK", offers = [], totalCount = offers.length, pageSize = 50, page = 1, omitTotalCount = false } = {}) {
   return `<?xml version="1.0" encoding="utf-8"?>
 <soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body>
-<GetListCustomerProjectsResponse xmlns="http://immowelt.de/services"><GetListCustomerProjectsResult>
+<GetListWithSortV2Response xmlns="http://immowelt.de/services"><GetListWithSortV2Result>
 <Status>${status}</Status>
 <EstatePropertyList>${offers.map(listProperty).join("\n")}</EstatePropertyList>
 ${omitTotalCount ? "" : `<TotalCount>${totalCount}</TotalCount>`}<PageSize>${pageSize}</PageSize><CurrentPage>${page}</CurrentPage>
-</GetListCustomerProjectsResult></GetListCustomerProjectsResponse>
+</GetListWithSortV2Result></GetListWithSortV2Response>
 </soap:Body></soap:Envelope>`;
 }
 
@@ -104,14 +136,18 @@ export function exposeInner(o) {
     item("AreaLiving", "Wohnfläche", `${de(o.area)} m²`),
     item("Rooms", "Zimmer", String(o.rooms)),
     ...o.items.map((it) => item(it.id, it.title, it.value)),
-    ...(o.info1 ? [item("Info1", "Objektbeschreibung", o.info1)] : []),
-    ...(o.info2 ? [item("Info2", "Sonstiges", o.info2)] : []),
-    ...(o.info3 ? [item("Info3", "Lagebeschreibung", o.info3)] : []),
+    ...(o.sections
+      ? o.sections.map((s) => item(s.id, s.title, s.text))
+      : [
+          ...(o.info1 ? [item("Info1", "Objektbeschreibung", o.info1)] : []),
+          ...(o.info2 ? [item("Info2", "Sonstiges", o.info2)] : []),
+          ...(o.info3 ? [item("Info3", "Lagebeschreibung", o.info3)] : []),
+        ]),
   ];
   const images = o.images
     .map((img, i) => `<image id="${i}"${img.floorplan ? ' type="Grundriss"' : ""}><source>${imageUrl(img, "480x0")}</source><source_thumbnail>${imageUrl(img, "100x70")}</source_thumbnail><source_XXL>${imageUrl(img, "640x0")}</source_XXL></image>`)
     .join("");
-  return `<expose><address AdrGuid="${o.ownerGuid}"/><estate id="${o.estateId}" guid="${o.guid}" onlineid="${o.onlineId}" salestype="${o.salesType}">
+  return `<expose><address${o.ownerGuid ? ` AdrGuid="${o.ownerGuid}"` : ""}/><estate id="${o.estateId}" guid="${o.guid}" onlineid="${o.onlineId}" salestype="${o.salesType}">
 ${items.join("\n")}
 </estate><images>${images}</images>${(o.documents || []).length ? `<attachments>${o.documents.map((d, i) => `<document id="${i}"><source>https://ms.immowelt.org/doc-${d}</source></document>`).join("")}</attachments>` : ""}
 <extensions><environmentmap visible="true"/><contactformular visible="true"/></extensions><GeoData><Latitude>47.0</Latitude><Longitude>9.0</Longitude></GeoData></expose>`;
@@ -190,28 +226,23 @@ export function fakeImmowelt(state) {
       const body = String(init.body || "");
       state.calls.auth.push(/<tns:ApiKey>([^<]*)</.exec(body)?.[1] || "");
       if (state.apiKey && !body.includes(`<tns:ApiKey>${state.apiKey}</tns:ApiKey>`)) return respond("<soap:Envelope xmlns:soap='http://schemas.xmlsoap.org/soap/envelope/'><soap:Body><soap:Fault><faultstring>Access denied</faultstring></soap:Fault></soap:Body></soap:Envelope>", 500);
+      if (body.includes("<tns:GetListCustomerProjects")) {
+        state.calls.deprecated = (state.calls.deprecated || 0) + 1;
+        return respond("<soap:Envelope xmlns:soap='http://schemas.xmlsoap.org/soap/envelope/'><soap:Body><soap:Fault><faultcode>soap:Server</faultcode><faultstring>GetListCustomerProjects is deprecated and no longer served.</faultstring></soap:Fault></soap:Body></soap:Envelope>", 500);
+      }
       if (body.includes("<tns:GetListByEstateGuids>")) {
-        // offers Immowelt has online but keeps out of its lists (state.unlisted) are reachable by GUID
         state.calls.list--;
         state.calls.byGuids = (state.calls.byGuids || 0) + 1;
         const hookedG = state.hooks?.byGuids?.(state.calls.byGuids);
         if (hookedG) return hookedG instanceof Response ? hookedG : respond(hookedG);
-        const asked = (/<tns:EstateGuids>([^<]*)</.exec(body)?.[1] || "").split(",").map((g) => g.trim().toUpperCase());
-        const found = [...state.offers, ...(state.unlisted || [])].filter((o) => asked.includes(o.guid.toUpperCase()));
-        return respond(listEnvelope({ offers: found, totalCount: found.length, status: found.length ? "OK" : "NoData" }));
+        return respond("<soap:Envelope xmlns:soap='http://schemas.xmlsoap.org/soap/envelope/'><soap:Body><soap:Fault><faultcode>soap:Server</faultcode><faultstring>Interner Server Fehler.</faultstring></soap:Fault></soap:Body></soap:Envelope>", 500);
+      }
+      if (!body.includes("<tns:GetListWithSortV2>")) {
+        return respond(listEnvelope({ status: "UnknownLocation", offers: [], totalCount: 0 }));
       }
       if (!/<tns:GeoID>\d+<\/tns:GeoID>/.test(body)) return respond(listEnvelope({ status: "UnknownLocation", offers: [], totalCount: 0 }));
       const page = Number(/<tns:CurrentPage>(\d+)</.exec(body)?.[1] || 1);
       const pageSize = state.pageSizeOverride || Number(/<tns:PageSize>(\d+)</.exec(body)?.[1] || 50);
-      if (/<tns:IncludeIwObj>false</.test(body)) {
-        // second list: only offers released for the own homepage ("Projekt extern")
-        state.calls.list--;
-        state.calls.listHomepage = (state.calls.listHomepage || 0) + 1;
-        const hookedOwn = state.hooks?.listHomepage?.(page, state.calls.listHomepage);
-        if (hookedOwn) return hookedOwn instanceof Response ? hookedOwn : respond(hookedOwn);
-        const own = (state.homepageOnly || []).map((id) => state.offers.find((o) => o.onlineId === id || o.guid === id)).filter(Boolean);
-        return respond(listEnvelope({ offers: own.slice((page - 1) * pageSize, page * pageSize), totalCount: own.length, pageSize, page, status: own.length ? "OK" : "NoData" }));
-      }
       const hooked = state.hooks?.list?.(page, state.calls.list);
       if (hooked) return hooked instanceof Response ? hooked : respond(hooked);
       const offers = state.offers.slice((page - 1) * pageSize, page * pageSize);
@@ -226,7 +257,7 @@ export function fakeImmowelt(state) {
       if (!o) return respond(exposeEnvelope(null, { status: "Invalid" }));
       return respond(exposeEnvelope(o));
     }
-    if (u.startsWith("https://ms.immowelt.org/")) {
+    if (u.startsWith("https://ms.immowelt.org/") || u.startsWith("https://mms.immowelt.de/")) {
       state.calls.image++;
       const hooked = state.hooks?.image?.(u, state.calls.image, init);
       if (hooked) return hooked;

@@ -3,11 +3,14 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { parseXml, XmlError, attr, child, textContent } from "../scripts/lib/immowelt/xml.mjs";
 import { sanitizeRichText, plainText } from "../scripts/lib/immowelt/html.mjs";
-import { buildListEnvelope, buildExposeEnvelope, parseListResponse, parseExposeResponse, fetchInventory, fetchExpose, soapCall, ImmoweltError } from "../scripts/lib/immowelt/soap.mjs";
+import { buildListEnvelope, buildExposeEnvelope, parseListResponse, parseExposeResponse, fetchInventory, fetchExpose, soapCall, parseCreateDate, ImmoweltError, ACTION_LIST } from "../scripts/lib/immowelt/soap.mjs";
 import { normalizeListing, buildSnapshot, coreHash, parseGermanNumber, formatEuro } from "../scripts/lib/immowelt/normalize.mjs";
 import { validateSnapshot, classifyChange, needsConfirmation, confirmationState } from "../scripts/lib/immowelt/validate.mjs";
 import { normalizeGuid, dashedGuid, planLegacyMigration } from "../scripts/lib/immowelt/identity.mjs";
-import { realInventory, offer, fakeImmowelt, listEnvelope, exposeEnvelope, exposeInner, respondXml, PROFILE_GUID } from "../test-support/immowelt/builder.mjs";
+import { realInventory, liveInventory, offer, fakeImmowelt, listEnvelope, exposeEnvelope, exposeInner, respondXml, PROFILE_GUID } from "../test-support/immowelt/builder.mjs";
+import { hostAllowed } from "../scripts/lib/immowelt/validate.mjs";
+import { fetchSnapshot } from "../scripts/lib/immowelt/pipeline.mjs";
+import { loadConfig } from "../scripts/lib/immowelt/config.mjs";
 
 const fx = (name) => readFileSync(new URL(`./fixtures/immowelt/${name}`, import.meta.url), "utf8");
 const noSleep = { sleepImpl: async () => {}, retries: 2 };
@@ -55,10 +58,21 @@ test("HTML: Listen, reiner Text mit Zeilenumbrüchen, einzelnes '<'", () => {
 /* ---------- Envelope / Liste ---------- */
 test("Envelope: GeoID wird gesendet, Reihenfolge wie im WSDL, Schlüssel escaped", () => {
   const env = buildListEnvelope("a<b&c", { geoId: 108, page: 2, pageSize: 50 });
-  assert.match(env, /<tns:GeoID>108<\/tns:GeoID>\s*<tns:ls>createdatedesc<\/tns:ls>\s*<tns:IncludeIwObj>true<\/tns:IncludeIwObj>\s*<tns:CurrentPage>2<\/tns:CurrentPage>\s*<tns:PageSize>50<\/tns:PageSize>/);
+  assert.equal(ACTION_LIST, "http://immowelt.de/services/GetListWithSortV2");
+  assert.match(env, /<tns:GetListWithSortV2>/);
+  assert.match(env, /<tns:GeoID>108<\/tns:GeoID>\s*<tns:CurrentPage>2<\/tns:CurrentPage>\s*<tns:PageSize>50<\/tns:PageSize>\s*<tns:ls>createdatedesc<\/tns:ls>\s*<tns:UseBigImage>false<\/tns:UseBigImage>/);
+  assert.ok(!/IncludeIwObj|Intranet/.test(env));
   assert.match(env, /<tns:ApiKey>a&lt;b&amp;c<\/tns:ApiKey>/);
   assert.match(buildExposeEnvelope("k", "e40350be-25f9-49f0-81cc-e3377e64699a"), /<tns:EstateGuid>E40350BE25F949F081CCE3377E64699A<\/tns:EstateGuid>/);
   assert.throws(() => buildExposeEnvelope("k", "2ql2c52"), /GUID ungültig/);
+});
+test("Liste: falsche Antwort-Wrapper werden abgelehnt", () => {
+  const ok = listEnvelope({ offers: realInventory().slice(0, 1) });
+  assert.equal(parseListResponse(ok).totalCount, 1);
+  const wrong = ok.replaceAll("GetListWithSortV2", "GetListCustomerProjects");
+  assert.throws(() => parseListResponse(wrong), (e) => e.code === "immowelt_list_wrapper");
+  const missing = ok.replace("<GetListWithSortV2Result>", "<OtherResult>").replace("</GetListWithSortV2Result>", "</OtherResult>");
+  assert.throws(() => parseListResponse(missing), (e) => e.code === "immowelt_list_wrapper");
 });
 test("Liste (echte Struktur): 32-stellige GUID ohne Bindestriche wird akzeptiert", () => {
   const r = parseListResponse(fx("list-real-shape.xml"));
@@ -106,6 +120,7 @@ test("Exposé: Adressmodus street übernimmt die Straße, falscher Eigentümer u
   assert.equal(L.street, "Fixturestraße 1");
   assert.ok(L.fact_rows.some((r) => r.label === "Straße" && r.value === "Fixturestraße 1"));
   assert.throws(() => normalizeListing(list.properties[0], parse(inner), { position: 0, expectedOwnerGuid: "00000000000000000000000000000000" }), (e) => e.code === "immowelt_owner_mismatch");
+  assert.throws(() => normalizeListing(list.properties[0], parse(inner.replace(/ AdrGuid="[^"]*"/, "")), { position: 0, expectedOwnerGuid: PROFILE_GUID }), (e) => e.code === "immowelt_owner_missing");
   assert.throws(() => normalizeListing(list.properties[0], parse(inner.replace('guid="E40350BE25F949F081CCE3377E64699A"', 'guid="00000000000000000000000000000001"')), { position: 0 }), (e) => e.code === "immowelt_identity_mismatch");
   assert.throws(() => normalizeListing(list.properties[0], parse(inner.replace('salestype="2"', 'salestype="1"')), { position: 0 }), (e) => e.code === "immowelt_unknown_sales_type");
   assert.throws(() => parseExposeResponse(exposeEnvelope(null, { status: "Invalid" })), (e) => e.code === "immowelt_expose_status" && e.statusName === "Invalid");
@@ -160,6 +175,12 @@ test("Transport: Timeout/5xx werden wiederholt, Zugriff verweigert nicht; Schlü
   const deny = async () => (denied++, new Response("<soap:Envelope xmlns:soap='x'><soap:Body><soap:Fault><faultstring>Access denied</faultstring></soap:Fault></soap:Body></soap:Envelope>", { status: 500 }));
   await assert.rejects(soapCall("u", "a", buildListEnvelope("SECRET-KEY-123"), { fetchImpl: deny, ...noSleep }), (e) => e.code === "immowelt_access_denied" && !e.message.includes("SECRET-KEY-123"));
   assert.equal(denied, 1);
+  let deprecated = 0;
+  const gone = async () => (deprecated++, new Response("<soap:Envelope xmlns:soap='http://schemas.xmlsoap.org/soap/envelope/'><soap:Body><soap:Fault><faultcode>soap:Server</faultcode><faultstring>GetListCustomerProjects is deprecated and no longer served.</faultstring></soap:Fault></soap:Body></soap:Envelope>", { status: 500 }));
+  await assert.rejects(soapCall("u", "a", buildListEnvelope("SECRET-KEY-123"), { fetchImpl: gone, ...noSleep }), (e) => e.code === "immowelt_method_deprecated" && /deprecated and no longer served/.test(e.message) && !e.message.includes("SECRET-KEY-123"));
+  assert.equal(deprecated, 1, "Deprecation-Fault wird nicht wiederholt");
+  const leak = async () => new Response("<soap:Envelope xmlns:soap='x'><soap:Body><soap:Fault><faultstring>internal boom SECRET-KEY-123 and raw stack</faultstring></soap:Fault></soap:Body></soap:Envelope>", { status: 500 });
+  await assert.rejects(soapCall("u", "a", buildListEnvelope("SECRET-KEY-123"), { fetchImpl: leak, ...noSleep }), (e) => e.code === "immowelt_soap_fault" && !e.message.includes("SECRET-KEY-123") && !/internal boom|raw stack/.test(e.message));
   const hang = (_u, init) => new Promise((_, rej) => init.signal.addEventListener("abort", () => rej(Object.assign(new Error("aborted"), { name: "AbortError" }))));
   await assert.rejects(soapCall("u", "a", "x", { fetchImpl: hang, timeoutMs: 20, retries: 1, sleepImpl: async () => {} }), (e) => e.code === "immowelt_timeout" && e.attempts === 2);
   const cut = async () => respondXml(listEnvelope({ offers: realInventory() }).slice(0, 900));
@@ -297,6 +318,80 @@ test("Identität: Kennungs-Beleg schlägt Bildüberschneidung; geteilte Projektb
   const guidRow = [{ id: "7bff84e7-8370-471d-b359-5319c8df10ef", slug: "alt-b9", active: true, images: pics("2k57b5v") }];
   const g = planLegacyMigration(guidRow, snap.listings, []);
   assert.deepEqual([g.legacy[0].decision, g.legacy[0].target.online_id, g.legacy[0].evidence.map((e) => e.type)], ["match", "2zbf747", ["guid_equal"]]);
+});
+
+test("CreateDate: Format DD.MM.YYYY HH:mm:ss, sonst ungültig", () => {
+  assert.equal(parseCreateDate("17.09.2026 17:25:35"), Date.UTC(2026, 8, 17, 17, 25, 35));
+  assert.equal(parseCreateDate(""), null);
+  assert.equal(parseCreateDate("2026-09-17T17:25:35"), null);
+  assert.equal(parseCreateDate("32.09.2026 17:25:35"), null);
+});
+test("Abschnitte: fehlendes Info5 und vertauschte Info-IDs mappen Texte nach Titel, nie nach Position", () => {
+  const o = offer("2nyac5n", {
+    guid: "6FD6062E32F44F02AF80D854BD090279",
+    title: "2 1/2 Zimmer Penthouse Wohnung",
+    price: 380000,
+    area: 75,
+    rooms: 2,
+    sections: [
+      { id: "Info1", title: "Ausstattung", text: "Balkon, Aufzug" },
+      { id: "Info2", title: "Objektbeschreibung", text: "Penthouse-Beschreibung" },
+      { id: "Info3", title: "Sonstiges", text: "Sonstiges:\nHeizungsart: Heizkoerper" },
+      { id: "Info4", title: "Lagebeschreibung", text: "Lage in Fürstenberg" },
+    ],
+  });
+  const prop = parseListResponse(listEnvelope({ offers: [o] })).properties[0];
+  const L = normalizeListing(prop, parseExposeResponse(exposeEnvelope(o)).expose, { position: 0, ...cfg, expectedOwnerGuid: PROFILE_GUID });
+  assert.equal(L.description, "Penthouse-Beschreibung");
+  assert.equal(L.location_description, "Lage in Fürstenberg");
+  assert.equal(L.additional_information, "Sonstiges:\nHeizungsart: Heizkoerper");
+  const missing = offer("2nyac5n", {
+    guid: "6FD6062E32F44F02AF80D854BD090279",
+    title: "Penthouse",
+    price: 1,
+    area: 1,
+    rooms: 1,
+    sections: [
+      { id: "Info1", title: "Objektbeschreibung", text: "Nur Objekt" },
+      { id: "Info2", title: "Ausstattung", text: "Balkon" },
+      { id: "Info3", title: "Sonstiges", text: "Hinweis inkl. Heizungsart" },
+    ],
+  });
+  const L2 = normalizeListing(parseListResponse(listEnvelope({ offers: [missing] })).properties[0], parseExposeResponse(exposeEnvelope(missing)).expose, { position: 0, ...cfg });
+  assert.equal(L2.description, "Nur Objekt");
+  assert.equal(L2.location_description, null, "fehlende Lagebeschreibung bleibt leer");
+  assert.equal(L2.additional_information, "Hinweis inkl. Heizungsart");
+});
+test("Lage: GeoDescription liefert den Stadtteil", () => {
+  const o = offer("2k57b5v", { title: "3 Zimmer", price: 330000, area: 67, rooms: 3, city: "Konstanz", geoDescription: "Konstanz (Wollmatingen)" });
+  const prop = parseListResponse(listEnvelope({ offers: [o] })).properties[0];
+  const L = normalizeListing(prop, parseExposeResponse(exposeEnvelope(o)).expose, { position: 0, ...cfg });
+  assert.equal(L.district, "Wollmatingen");
+  assert.match(L.location, /Wollmatingen/);
+});
+test("Medien: mms.immowelt.de ist über die bestehende Host-Allowlist erlaubt", () => {
+  assert.equal(hostAllowed("https://mms.immowelt.de/8/d/d/e/8dde84a1-a61f-45a6-a793-4cb1b97d11d5.png"), true);
+  assert.equal(hostAllowed("https://ms.immowelt.org/x/y/640x0"), true);
+  assert.equal(hostAllowed("https://evil.example/x"), false);
+});
+test("Live-Inventar: elf öffentliche Angebote, globale CreateDate-Sortierung, ungültiges Datum scheitert", async () => {
+  const offers = liveInventory().map((o, i) => ({ ...o, createDate: `${String(10 + i).padStart(2, "0")}.01.2026 10:00:00` }));
+  const cfgLive = loadConfig({ EICHMANN_STATE_DIR: "/tmp/eichmann-none", EICHMANN_SETTINGS_FILE: "/nonexistent", EICHMANN_EXTRA_GUIDS_FILE: "/nonexistent", IMMOWELT_EXPOSE_DELAY_MS: "0" });
+  const { snapshot } = await fetchSnapshot("k", cfgLive, { fetchImpl: fakeImmowelt({ offers: [...offers].reverse() }), sleepImpl: async () => {} });
+  assert.equal(snapshot.listings.length, 11);
+  assert.deepEqual(snapshot.listings.map((L) => L.immowelt_online_id), offers.map((o) => o.onlineId).reverse());
+  assert.deepEqual(snapshot.listings.map((L) => L.position), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  assert.deepEqual(snapshot.homepage_only_hidden, []);
+  assert.ok(snapshot.homepage_only_excluded.includes("2ql2c52"));
+  const tied = [
+    offer("2bbbbb2", { title: "B", price: 1, area: 1, rooms: 1, createDate: "01.02.2026 10:00:00" }),
+    offer("2aaaaa1", { title: "A", price: 1, area: 1, rooms: 1, createDate: "01.02.2026 10:00:00" }),
+  ];
+  const sorted = (await fetchSnapshot("k", cfgLive, { fetchImpl: fakeImmowelt({ offers: tied }), sleepImpl: async () => {} })).snapshot;
+  assert.deepEqual(sorted.listings.map((L) => L.immowelt_online_id), ["2aaaaa1", "2bbbbb2"]);
+  const bad = liveInventory();
+  bad[0] = { ...bad[0], createDate: "gestern" };
+  await assert.rejects(fetchSnapshot("k", cfgLive, { fetchImpl: fakeImmowelt({ offers: bad }), sleepImpl: async () => {} }), (e) => e.code === "immowelt_create_date");
 });
 
 test("Hilfsfunktionen: deutsche Zahlen und Preisformat", () => {

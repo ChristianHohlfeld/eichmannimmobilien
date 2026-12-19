@@ -1,0 +1,9 @@
+{
+  "_comment": "Angebote, die Immowelt nur für die eigene Homepage freigab und die GetListWithSortV2 nicht mehr liefert (Archiv snapshots/55888b7ae135868f/list-geo108-homepage-p1.xml.gz, Stand der bekannten Ausschlüsse). Sie dürfen nicht veröffentlicht werden. Erscheint eines davon unerwartet wieder in der API-Liste, bricht der Abgleich ab. homepage_only_hidden=[] nach einem erfolgreichen Lauf bedeutet nur, dass keines dieser Objekte in der aktuellen API-Liste stand – nicht, dass sie bei Immowelt nicht mehr existieren.",
+  "source": "snapshots/55888b7ae135868f/list-geo108-homepage-p1.xml.gz",
+  "offers": [
+    { "online_id": "2ql2c52", "estate_id": "90187795", "guid": "E40350BE25F949F081CCE3377E64699A" },
+    { "online_id": "2gwzk5x", "estate_id": "82757629", "guid": "1761ED04531E4A84941D0829F8AE1B8A" },
+    { "online_id": "2el575c", "estate_id": "80024691", "guid": "550232A49AC24156937F5CBB6A1846A5" }
+  ]
+}
