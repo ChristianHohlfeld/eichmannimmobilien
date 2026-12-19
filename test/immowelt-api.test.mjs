@@ -7,10 +7,8 @@ import { buildListEnvelope, buildExposeEnvelope, parseListResponse, parseExposeR
 import { normalizeListing, buildSnapshot, coreHash, parseGermanNumber, formatEuro } from "../scripts/lib/immowelt/normalize.mjs";
 import { validateSnapshot, classifyChange, needsConfirmation, confirmationState } from "../scripts/lib/immowelt/validate.mjs";
 import { normalizeGuid, dashedGuid, planLegacyMigration } from "../scripts/lib/immowelt/identity.mjs";
-import { realInventory, liveInventory, offer, fakeImmowelt, listEnvelope, exposeEnvelope, exposeInner, respondXml, PROFILE_GUID } from "../test-support/immowelt/builder.mjs";
+import { realInventory, offer, fakeImmowelt, listEnvelope, exposeEnvelope, exposeInner, respondXml, PROFILE_GUID } from "../test-support/immowelt/builder.mjs";
 import { hostAllowed } from "../scripts/lib/immowelt/validate.mjs";
-import { fetchSnapshot } from "../scripts/lib/immowelt/pipeline.mjs";
-import { loadConfig } from "../scripts/lib/immowelt/config.mjs";
 
 const fx = (name) => readFileSync(new URL(`./fixtures/immowelt/${name}`, import.meta.url), "utf8");
 const noSleep = { sleepImpl: async () => {}, retries: 2 };
@@ -374,26 +372,6 @@ test("Medien: mms.immowelt.de ist über die bestehende Host-Allowlist erlaubt", 
   assert.equal(hostAllowed("https://ms.immowelt.org/x/y/640x0"), true);
   assert.equal(hostAllowed("https://evil.example/x"), false);
 });
-test("Live-Inventar: elf öffentliche Angebote, globale CreateDate-Sortierung, ungültiges Datum scheitert", async () => {
-  const offers = liveInventory().map((o, i) => ({ ...o, createDate: `${String(10 + i).padStart(2, "0")}.01.2026 10:00:00` }));
-  const cfgLive = loadConfig({ EICHMANN_STATE_DIR: "/tmp/eichmann-none", EICHMANN_SETTINGS_FILE: "/nonexistent", EICHMANN_EXTRA_GUIDS_FILE: "/nonexistent", IMMOWELT_EXPOSE_DELAY_MS: "0" });
-  const { snapshot } = await fetchSnapshot("k", cfgLive, { fetchImpl: fakeImmowelt({ offers: [...offers].reverse() }), sleepImpl: async () => {} });
-  assert.equal(snapshot.listings.length, 11);
-  assert.deepEqual(snapshot.listings.map((L) => L.immowelt_online_id), offers.map((o) => o.onlineId).reverse());
-  assert.deepEqual(snapshot.listings.map((L) => L.position), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-  assert.deepEqual(snapshot.homepage_only_hidden, []);
-  assert.ok(snapshot.homepage_only_excluded.includes("2ql2c52"));
-  const tied = [
-    offer("2bbbbb2", { title: "B", price: 1, area: 1, rooms: 1, createDate: "01.02.2026 10:00:00" }),
-    offer("2aaaaa1", { title: "A", price: 1, area: 1, rooms: 1, createDate: "01.02.2026 10:00:00" }),
-  ];
-  const sorted = (await fetchSnapshot("k", cfgLive, { fetchImpl: fakeImmowelt({ offers: tied }), sleepImpl: async () => {} })).snapshot;
-  assert.deepEqual(sorted.listings.map((L) => L.immowelt_online_id), ["2aaaaa1", "2bbbbb2"]);
-  const bad = liveInventory();
-  bad[0] = { ...bad[0], createDate: "gestern" };
-  await assert.rejects(fetchSnapshot("k", cfgLive, { fetchImpl: fakeImmowelt({ offers: bad }), sleepImpl: async () => {} }), (e) => e.code === "immowelt_create_date");
-});
-
 test("Hilfsfunktionen: deutsche Zahlen und Preisformat", () => {
   assert.equal(parseGermanNumber("1.200,00 € (inkl. Nebenkosten)"), 1200);
   assert.equal(parseGermanNumber("46,54 m²"), 46.54);

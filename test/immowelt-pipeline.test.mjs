@@ -630,6 +630,27 @@ test("Bestand: nur für die eigene Homepage freigegebene Angebote sind ausgeblen
   await assert.rejects(Pipeline.fetchSnapshot("k", loadConfig(base), opts(reappeared)), (err) => err.code === "immowelt_homepage_only_reappeared");
 });
 
+test("Live-Inventar: elf öffentliche Angebote, globale CreateDate-Sortierung, ungültiges Datum scheitert", { skip }, async () => {
+  const { loadConfig } = await import("../scripts/lib/immowelt/config.mjs");
+  const offers = B.liveInventory().map((o, i) => ({ ...o, createDate: `${String(10 + i).padStart(2, "0")}.01.2026 10:00:00` }));
+  const cfgLive = loadConfig({ EICHMANN_STATE_DIR: path.join(os.tmpdir(), "eichmann-none"), EICHMANN_SETTINGS_FILE: "/nonexistent", EICHMANN_EXTRA_GUIDS_FILE: "/nonexistent", IMMOWELT_EXPOSE_DELAY_MS: "0" });
+  const { snapshot } = await Pipeline.fetchSnapshot("k", cfgLive, { fetchImpl: B.fakeImmowelt({ offers: [...offers].reverse() }), sleepImpl: async () => {} });
+  assert.equal(snapshot.listings.length, 11);
+  assert.deepEqual(snapshot.listings.map((L) => L.immowelt_online_id), offers.map((o) => o.onlineId).reverse());
+  assert.deepEqual(snapshot.listings.map((L) => L.position), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  assert.deepEqual(snapshot.homepage_only_hidden, []);
+  assert.ok(snapshot.homepage_only_excluded.includes("2ql2c52"));
+  const tied = [
+    B.offer("2bbbbb2", { title: "B", price: 1, area: 1, rooms: 1, createDate: "01.02.2026 10:00:00" }),
+    B.offer("2aaaaa1", { title: "A", price: 1, area: 1, rooms: 1, createDate: "01.02.2026 10:00:00" }),
+  ];
+  const sorted = (await Pipeline.fetchSnapshot("k", cfgLive, { fetchImpl: B.fakeImmowelt({ offers: tied }), sleepImpl: async () => {} })).snapshot;
+  assert.deepEqual(sorted.listings.map((L) => L.immowelt_online_id), ["2aaaaa1", "2bbbbb2"]);
+  const bad = B.liveInventory();
+  bad[0] = { ...bad[0], createDate: "gestern" };
+  await assert.rejects(Pipeline.fetchSnapshot("k", cfgLive, { fetchImpl: B.fakeImmowelt({ offers: bad }), sleepImpl: async () => {} }), (e) => e.code === "immowelt_create_date");
+});
+
 // Control/watchlist GUIDs: now delivered directly by GetListWithSortV2.
 const UNLISTED = () => B.previouslyUnlisted();
 const writeExtra = (file, guids) => fs.writeFileSync(file, JSON.stringify({ offers: guids.map((guid) => ({ guid })) }));
