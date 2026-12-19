@@ -296,7 +296,7 @@ Die vollständige Beschreibung (Architektur, Schlüssel, Rollout, Rollback, Alar
 Quelle (offizielle Immowelt-SOAP-API, kein Scraping des öffentlichen Profils, keine Captcha-Umgehung):
 
 ```text
-https://api.immowelt.de/WebServices/EstateService.asmx   GetListCustomerProjects      (vollständige Angebotsliste)
+https://api.immowelt.de/WebServices/EstateService.asmx   GetListWithSortV2            (vollständige Angebotsliste)
 https://api.immowelt.de/WebServices/EstateExpose.asmx    GetEstateExposeByEstateGuid  (Exposé je Angebot)
 ```
 

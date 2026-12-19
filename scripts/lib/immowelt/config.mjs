@@ -82,15 +82,18 @@ export function loadConfig(processEnv = process.env) {
     mediaIndexFile: path.join(immoweltDir, "media-index.json"),
     identityPlanFile: path.join(immoweltDir, "identity-plan.json"),
     identityMapFile: path.resolve(env.EICHMANN_IDENTITY_MAP_FILE || path.join(env.EICHMANN_APP_DIR || REPO_ROOT, "data", "sot", "immowelt-identity-map.json")),
-    // Offers Immowelt has online but does not put into its lists (no location id): fetched by their GUID.
+    // Control/watchlist: GUIDs that must stay consistent with the main list. Never auto-merged via GetListByEstateGuids.
     extraGuidsFile: path.resolve(env.EICHMANN_EXTRA_GUIDS_FILE || path.join(env.EICHMANN_APP_DIR || REPO_ROOT, "data", "sot", "immowelt-extra-guids.json")),
+    homepageOnlyFile: path.resolve(env.EICHMANN_HOMEPAGE_ONLY_FILE || path.join(env.EICHMANN_APP_DIR || REPO_ROOT, "data", "sot", "immowelt-homepage-only.json")),
+    listingApprovalsFile: path.resolve(env.EICHMANN_LISTING_APPROVALS_FILE || path.join(env.EICHMANN_APP_DIR || REPO_ROOT, "data", "sot", "immowelt-listing-approvals.json")),
 
     // Immowelt API
     geoIds: list(env.IMMOWELT_GEO_IDS, ["108"]).map(Number),
     pageSize: int(env.IMMOWELT_PAGE_SIZE, 50),
     listSort: env.IMMOWELT_LIST_SORT || "createdatedesc",
-    // Offers released for the own homepage only (not public on immowelt.de): hidden until decided; "true" shows them.
+    // GetListWithSortV2 already omits homepage-only offers. Showing them is no longer supported.
     includeHomepageOnly: env.IMMOWELT_INCLUDE_HOMEPAGE_ONLY === "true",
+    includeHomepageOnlyConfigured: Object.prototype.hasOwnProperty.call(env, "IMMOWELT_INCLUDE_HOMEPAGE_ONLY"),
     profileGuid: env.IMMOWELT_PROFILE_GUID === "" ? null : env.IMMOWELT_PROFILE_GUID || DEFAULT_PROFILE_GUID,
     soap: { timeoutMs: int(env.IMMOWELT_TIMEOUT_MS, 30_000), retries: int(env.IMMOWELT_RETRIES, 3), backoffMs: int(env.IMMOWELT_BACKOFF_MS, 1_500) },
     exposeDelayMs: int(env.IMMOWELT_EXPOSE_DELAY_MS, 250),

@@ -69,7 +69,7 @@ Inhalt: [1 Kurzfassung](#1-kurzfassung-und-garantien) · [2 Architektur](#2-arch
 
 | Garantie | Wodurch |
 |---|---|
-| Einweg | Der Code enthält genau zwei API-Aufrufe (`GetListCustomerProjects`, `GetEstateExposeByEstateGuid`) und Bild-Abrufe. Es gibt keinen schreibenden Aufruf. |
+| Einweg | Der Code enthält genau zwei API-Aufrufe (`GetListWithSortV2`, `GetEstateExposeByEstateGuid`) und Bild-Abrufe. Es gibt keinen schreibenden Aufruf. |
 | Hart überschreiben | Jedes Angebot ersetzt seine Zeile vollständig. Sichtbarkeit wird erzwungen (`active=1`, `site_hidden=0`, Detailseite an). Lokale Titel-, Text- und Adresskorrekturen gelten für API-Angebote nicht; die Sichtbarkeit lässt sich im Admin nicht mehr ändern (HTTP 409). |
 | Eigene Inserate bleiben | Geschrieben wird ausschließlich `origin = immowelt`; die Transaktion bricht ab, wenn sich eine eigene Zeile verändert hätte. |
 | Fail-closed, letzter guter Stand | Alles vor dem Umschalten arbeitet auf Kopien. Scheitert ein Schritt, wird nichts Öffentliches berührt. |
@@ -104,7 +104,7 @@ Timer (:07 / :37)  →  node scripts/immowelt-sync.mjs run --trigger timer
  2  Angehalten?       ja → Zustand „held“, Ende
  3  Nachholen         wurde der letzte Lauf zwischen Datenbank und Umschalten unterbrochen → Umschalten abschließen
  4  Schlüssel         /var/lib/eichmann/secrets/immowelt-api.json; fehlt → „awaiting_api_key“
- 5  Bestand lesen     GetListCustomerProjects (GeoID 108), alle Seiten, bis TotalCount erreicht ist
+ 5  Bestand lesen     GetListWithSortV2 (GeoID 108, UseBigImage=false), alle Seiten, bis TotalCount erreicht ist
  6  Exposés lesen     GetEstateExposeByEstateGuid für JEDES Angebot
  7  Normalisieren     ein Datensatz je Angebot: Kennungen, Kauf/Miete, Preis, Fakten, Texte, Bilder
  8  Prüfen            vollständig und widerspruchsfrei? sonst Abbruch
@@ -168,8 +168,8 @@ Kennungen, Preis, Fakten, Abschnitts-Hashes, Bildliste).
 | Inhalt | Quelle in der API | Auf der Website |
 |---|---|---|
 | An / aus | Angebot steht in der vollständigen Liste (`TotalCount` bestätigt) | In der Liste = online. Nicht in der Liste = offline; der Datensatz bleibt als zurückgezogen in der Datenbank. Wieder an = dieselbe URL wie vorher. |
-| Nur Homepage | Die Liste (`IncludeIwObj=true`) enthält auch Angebote, die Immowelt nur für die eigene Homepage freigibt („Projekt extern“, auf immowelt.de nicht öffentlich); dieselbe Liste mit `IncludeIwObj=false` nennt genau diese | Vorläufig ausgeblendet (Chris, 11.11.2026): Miete Königsbau und DG-Wohnung standen vor dem API-Umbau nicht auf der Website; bis Helmut bestätigt, dass sie gewollt sind, erscheinen solche Angebote nicht. Freigeben: `IMMOWELT_INCLUDE_HOMEPAGE_ONLY=true` in `sync.env` (oder Vorgabe in `config.mjs`). Ist die zweite Liste nicht lesbar oder widersprüchlich, schlägt der Lauf fehl. |
-| Einzelabruf | Angebote, die auf immowelt.de online sind, aber in keiner API-Liste stehen (in Immowelts Daten fehlt die Orts-ID, alle Listen suchen über den Ort): ihre GUID steht in `data/sot/immowelt-extra-guids.json` | Bei jedem Lauf per `GetListByEstateGuids` + Exposé geholt; Inhalte ausschließlich aus der API, in der Datei steht nur die Kennung. Gehört das Angebot nicht zum Eichmann-Profil, ist die Antwort widersprüchlich oder nicht lesbar: Lauf schlägt fehl, letzter Stand bleibt. Bei Immowelt gelöscht (Liste und Exposé melden es beide): offline. Wieder in der normalen Liste: Eintrag wirkungslos. Grenze: Ein NEUES Angebot ohne Orts-ID erscheint nicht von selbst – es muss hier eingetragen werden, bis Immowelt die Orts-ID setzt. |
+| Nur Homepage | `GetListWithSortV2` liefert die bekannten Nur-Homepage-Objekte nicht mehr. Die drei Kennungen stehen in `data/sot/immowelt-homepage-only.json` | Sie werden nicht veröffentlicht. Taucht eines wieder in der API-Liste auf, bricht der Lauf ab. `IMMOWELT_INCLUDE_HOMEPAGE_ONLY=true` ist ein Konfigurationsfehler. `homepage_only_hidden: []` heißt nur, dass keines in der aktuellen Liste stand. |
+| Kontrollliste | GUIDs in `data/sot/immowelt-extra-guids.json` | Stehen alle in der Hauptliste, gibt es keinen `GetListByEstateGuids`-Aufruf. Fehlt eine GUID, entscheidet nur das Exposé: `Invalid` erlaubt die Offline-Behandlung; `OK` oder ein technischer Fehler bricht die Veröffentlichung ab. `GetListByEstateGuids` bleibt höchstens Diagnose. |
 | Reihenfolge der Angebote | Reihenfolge der Liste (Sortierung `createdatedesc`) | Karten in dieser Reihenfolge, eigene Inserate davor |
 | Kennungen | `EstateProperty@id`, `@guid` (32 Hex-Zeichen), `@onlineID`; Liste und Exposé müssen übereinstimmen | intern und in `/ai/immowelt-snapshot.json`; die Objektseite trägt `data-online-id` |
 | Kauf / Miete | `Category@saleRentID` (Liste) und `estate@salestype` (Exposé): 1 = Kauf, 2 = Miete. Widerspruch oder unbekannter Wert = Fehler, keine Annahme | Faktzeile „Vermarktung“, Preiszeile, Zähltext („n Angebote (x Kauf, y Miete)“); sobald ein Mietangebot dabei ist, heißt die Überschrift „Aktuelle Angebote“ statt „Aktuelle Kaufangebote“. Mietangebote stehen nicht auf den Kauf-Themenseiten und zeigen keine Käuferprovision |

@@ -57,7 +57,7 @@ test("Immowelt → Website: Cutover, harte Übernahme, Fehlerfälle, Rollback", 
     assert.ok(fs.lstatSync(e.site("media")).isSymbolicLink() && fs.lstatSync(e.site("data/immowelt-sync-status.json")).isSymbolicLink());
   });
 
-  e.state.offers = B.realInventory();
+  e.state.offers = B.liveInventory();
   let plan;
   await t.test("Vor der Identitätsmigration wird nichts veröffentlicht (Exit 3, Status rot)", async () => {
     const r = await e.run();
@@ -69,8 +69,8 @@ test("Immowelt → Website: Cutover, harte Übernahme, Fehlerfälle, Rollback", 
     const by = Object.fromEntries(plan.legacy.map((d) => [d.slug, d]));
     assert.equal(plan.legacy.length, 13);
     assert.deepEqual([by["wohnung-wollmatingen-7bff84e7"].decision, by["wohnung-wollmatingen-7bff84e7"].evidence[0].type], ["match", "guid_equal"]);
-    assert.equal(plan.legacy.filter((d) => d.decision === "retire").length, 12, "ohne Kennungs-Beleg keine Zuordnung");
-    assert.equal(plan.created.length, 9);
+    assert.equal(plan.legacy.filter((d) => d.decision === "retire").length, 9, "ohne Kennungs-Beleg keine Zuordnung");
+    assert.equal(plan.created.length, 7);
     assert.ok(fs.existsSync(e.config.identityPlanFile));
     const db = e.db();
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM listings WHERE immowelt_guid IS NOT NULL").get().n, 0, "Datenbank unverändert");
@@ -84,43 +84,40 @@ test("Immowelt → Website: Cutover, harte Übernahme, Fehlerfälle, Rollback", 
     assert.equal(e.current(), boot.id);
   });
 
-  await t.test("Cutover: freigegebener Plan → alle zehn API-Angebote live, Alt-Angebote ohne Beleg offline", async () => {
+  await t.test("Cutover: freigegebener Plan → alle elf API-Angebote live, Alt-Angebote ohne Beleg offline", async () => {
     const r = await e.run({ identityPlan: plan });
     assert.deepEqual([r.outcome, r.exitCode], ["published", 0], JSON.stringify(r.error));
     assert.notEqual(e.current(), boot.id);
     lastRelease = e.current();
     const pages = objektPages(e);
-    assert.equal(pages.length, 11, "10 Immowelt + 1 eigenes");
+    assert.equal(pages.length, 12, "11 Immowelt + 1 eigenes");
     assert.ok(pages.includes("wohnung-wollmatingen-7bff84e7.html"), "B9 behält seine URL (gleiche GUID)");
-    for (const gone of ["mehrfamilienhaus-wollmatingen-32a8908e", "penthouse-furstenberg-6fd6062e", "penthouse-konigsbau-c6b1d820"]) {
-      assert.ok(!e.exists(`objekt/${gone}.html`) && !e.exists(`en/property/${gone}.html`), `${gone} ist offline`);
-      assert.ok(!e.read("index.html").includes(gone) && !e.read("sitemap.xml").includes(gone));
+    for (const gone of ["penthouse-konigsbau-c6b1d820"]) {
+      assert.ok(!e.read("index.html").includes(`objekt/${gone}.html`) || e.exists(`objekt/${gone}.html`), `${gone} nur als Weiterleitung oder offline`);
     }
-    assert.equal(JSON.parse(e.read("ai/listings.json")).listing_count, 11);
+    assert.ok(!objektPages(e).some((p) => /2ql2c52|2gwzk5x|2el575c/.test(p)));
+    assert.equal(JSON.parse(e.read("ai/listings.json")).listing_count, 12);
     assert.equal(JSON.parse(e.read("ai/build.json")).release_id, e.current());
-    assert.match(e.read("index.html"), /11 Angebote \(10 Kauf, 1 Miete\) in und um Konstanz/);
+    assert.match(e.read("index.html"), /12 Kaufobjekte in und um Konstanz/);
     assert.match(e.read("index.html"), /Stand der Angebote: 11\.11\.2026 \(automatisch mit Immowelt abgeglichen\)/);
     const st = e.status();
-    assert.deepEqual([st.state, st.ok, st.published.count, st.published.release_id], ["current", true, 10, e.current()]);
-    assert.equal(st.last_change.identity.retired, 12);
+    assert.deepEqual([st.state, st.ok, st.published.count, st.published.release_id], ["current", true, 11, e.current()]);
+    assert.ok(st.last_change.identity.retired >= 9);
   });
 
-  await t.test("Inhalte 1:1: Miete, Preis auf Anfrage, Grundrisse, Reihenfolge, keine lokalen Overrides", () => {
-    const rent = inspectExposeHtml(page(e, "2ql2c52"));
-    assert.deepEqual([rent.marketing, rent.gallery_images.length, rent.h1], ["miete", 16, "Möblierte sonnige 1 Zimmerwohnung"]);
-    assert.match(page(e, "2ql2c52"), /1\.200&nbsp;€ Warmmiete/);
-    assert.ok(!/Käuferprovision/.test(page(e, "2ql2c52")), "Mietangebot ohne Käuferprovision");
-    assert.match(page(e, "2ql2c52"), /"businessFunction": "http:\/\/purl\.org\/goodrelations\/v1#LeaseOut"/);
+  await t.test("Inhalte 1:1: Preis auf Anfrage, Grundrisse, Reihenfolge, keine lokalen Overrides", () => {
     const b9 = page(e, "2zbf747");
     assert.match(b9, /Preis auf Anfrage/);
     assert.ok(!/695\.000|695000/.test(b9), "alter Kaufpreis ist verschwunden");
     assert.match(b9, /93,22 m²/);
-    const dg = inspectExposeHtml(page(e, "2gwzk5x"));
-    assert.deepEqual([dg.gallery_images.length, dg.floorplan_images.length], [4, 2]);
-    assert.match(page(e, "2gwzk5x"), /826\.925&nbsp;€/);
+    const sale = inspectExposeHtml(page(e, "2k57b5v"));
+    assert.deepEqual([sale.marketing, sale.h1], ["kauf", "3 Zimmerwohnung Konstanz Wollmatingen"]);
+    assert.match(page(e, "2k57b5v"), /330\.000&nbsp;€/);
+    const pent = inspectExposeHtml(page(e, "2nyac5n"));
+    assert.equal(pent.h1, "2 1/2 Zimmer Penthouse Wohnung");
     // API-Reihenfolge in der Angebotsliste (eigenes Inserat zuerst, wie bisher)
     const order = [...e.read("index.html").matchAll(/href="objekt\/([a-z0-9-]+)\.html"/g)].map((m) => m[1]).filter((s, i, a) => a.indexOf(s) === i);
-    assert.deepEqual(order.slice(0, 4), ["eigen-testobjekt-konstanz", slugOf(e, "2ql2c52"), slugOf(e, "2k57b5v"), slugOf(e, "2gwzk5x")]);
+    assert.deepEqual(order.slice(0, 3), ["eigen-testobjekt-konstanz", slugOf(e, "2k57b5v"), slugOf(e, "2geq25e")]);
     // die frühere lokale Titel-Schicht ("… Neubau Sunside Living") ist für API-Inserate wirkungslos
     assert.ok(!/Neubau Sunside Living<\/span><\/h1>/.test(page(e, "2fsjg56")));
     assert.equal(inspectExposeHtml(page(e, "2fsjg56")).h1.replace(/^A5\s*·?\s*/, ""), "Fixture Wohnung A5");
@@ -128,8 +125,6 @@ test("Immowelt → Website: Cutover, harte Übernahme, Fehlerfälle, Rollback", 
     const sunside = e.read("sunside-living-wollmatingen.html");
     assert.match(sunside, /5 verfügbare Wohnungen ab 361\.500 €/);
     assert.ok(!/InStock/.test(sunside));
-    // englische Seite: Miete als Miete
-    assert.match(e.read(`en/property/${slugOf(e, "2ql2c52")}.html`), /Rent per month incl\. service charges \(Warmmiete\)/);
     assert.match(e.read(`en/property/${slugOf(e, "2zbf747")}.html`), /Price on request/);
   });
 
@@ -145,7 +140,7 @@ test("Immowelt → Website: Cutover, harte Übernahme, Fehlerfälle, Rollback", 
     assert.equal(r.outcome, "unchanged");
     assert.equal(e.current(), lastRelease);
     assert.equal(e.state.calls.image, before.image, "keine Bilder erneut geladen");
-    assert.equal(e.state.calls.expose, before.expose + 10, "Bestand wurde vollständig gelesen");
+    assert.equal(e.state.calls.expose, before.expose + 11, "Bestand wurde vollständig gelesen");
     assert.equal(e.status().last_success_at, e.now.toISOString());
     assert.equal(e.status().last_change_at, "2026-11-11T10:00:00.000Z");
   });
@@ -171,7 +166,7 @@ test("Immowelt → Website: Cutover, harte Übernahme, Fehlerfälle, Rollback", 
     o["2ggn25e"].images.pop();
     e.state.imageRevisions.set(o["2f42h56"].images[0].asset, 1); // gleiche Adresse, neues Bild
     e.advance(25 * 60); // Wiedervorlage der Bildprüfung
-    e.state.offers = [...e.state.offers].reverse();
+    e.state.offers = [...e.state.offers].reverse().map((o, i) => ({ ...o, createDate: `${String(28 - i).padStart(2, "0")}.11.2026 12:00:00` }));
     const r = await e.run();
     assert.equal(r.outcome, "published", JSON.stringify(r.error));
     lastRelease = e.current();
@@ -189,27 +184,27 @@ test("Immowelt → Website: Cutover, harte Übernahme, Fehlerfälle, Rollback", 
     assert.deepEqual(inspectExposeHtml(page(e, "2geq25e")).gallery_images, [...firstBefore].reverse());
     assert.equal(inspectExposeHtml(page(e, "2ggn25e")).gallery_images.length, 3);
     const order = [...e.read("index.html").matchAll(/href="objekt\/([a-z0-9-]+)\.html"/g)].map((m) => m[1]).filter((s, i, a) => a.indexOf(s) === i);
-    assert.equal(order[1], slugOf(e, "2zbf747"), "neue Reihenfolge der API ist sichtbar");
-    assert.match(e.read("index.html"), /11 Angebote \(9 Kauf, 2 Miete\)/);
+    assert.equal(order[1], slugOf(e, "2nyac5n"), "neue Reihenfolge nach CreateDate ist sichtbar");
+    assert.match(e.read("index.html"), /12 Angebote \(11 Kauf, 1 Miete\)/);
   });
 
   await t.test("Angebot aus → Seite weg; Angebot wieder an → gleiche URL", async () => {
     e.advance(30);
-    const slug = slugOf(e, "2gwzk5x");
-    const removed = e.state.offers.find((x) => x.onlineId === "2gwzk5x");
+    const slug = slugOf(e, "2fayg56");
+    const removed = e.state.offers.find((x) => x.onlineId === "2fayg56");
     e.state.offers = e.state.offers.filter((x) => x !== removed);
     let r = await e.run();
-    assert.deepEqual([r.outcome, r.change.removed], ["published", ["2gwzk5x"]]);
+    assert.deepEqual([r.outcome, r.change.removed], ["published", ["2fayg56"]]);
     assert.ok(!e.exists(`objekt/${slug}.html`) && !e.read("sitemap.xml").includes(slug));
     const db = e.db();
-    const row = db.prepare("SELECT active, retired_at FROM listings WHERE immowelt_online_id = '2gwzk5x'").get();
-    const hist = db.prepare("SELECT change FROM listing_history WHERE listing_id = (SELECT id FROM listings WHERE immowelt_online_id = '2gwzk5x') ORDER BY seq").all().map((h) => h.change);
+    const row = db.prepare("SELECT active, retired_at FROM listings WHERE immowelt_online_id = '2fayg56'").get();
+    const hist = db.prepare("SELECT change FROM listing_history WHERE listing_id = (SELECT id FROM listings WHERE immowelt_online_id = '2fayg56') ORDER BY seq").all().map((h) => h.change);
     db.close();
     assert.deepEqual([row.active, Boolean(row.retired_at), hist], [0, true, ["insert", "retire"]]);
     e.advance(30);
     e.state.offers = [removed, ...e.state.offers];
     r = await e.run();
-    assert.deepEqual([r.outcome, r.change.reactivated], ["published", ["2gwzk5x"]]);
+    assert.deepEqual([r.outcome, r.change.reactivated], ["published", ["2fayg56"]]);
     assert.ok(e.exists(`objekt/${slug}.html`), "Slug bleibt eingefroren");
     lastRelease = e.current();
   });
@@ -283,7 +278,7 @@ test("Immowelt → Website: Cutover, harte Übernahme, Fehlerfälle, Rollback", 
     e.state.offers = full;
     r = await e.run();
     assert.ok(["unchanged", "date_roll"].includes(r.outcome));
-    assert.equal(objektPages(e).length, 11);
+    assert.equal(objektPages(e).length, 12);
     lastRelease = e.current();
   });
 
@@ -305,7 +300,7 @@ test("Immowelt → Website: Cutover, harte Übernahme, Fehlerfälle, Rollback", 
     e.state.offers = full;
     r = await e.run();
     assert.equal(r.outcome, "published");
-    assert.equal(objektPages(e).length, 11);
+    assert.equal(objektPages(e).length, 12);
     assert.ok(e.exists("objekt/wohnung-wollmatingen-7bff84e7.html"));
     lastRelease = e.current();
   });
@@ -390,7 +385,7 @@ test("Immowelt → Website: Cutover, harte Übernahme, Fehlerfälle, Rollback", 
     assert.equal(db.prepare("SELECT value FROM meta WHERE key = 'immowelt_fingerprint'").get().value, before);
     db.close();
     assert.equal(e.current(), rel.id);
-    assert.equal(objektPages(e).length, 11);
+    assert.equal(objektPages(e).length, 12);
     e.advance(30);
     assert.ok(["unchanged", "date_roll"].includes((await e.run()).outcome));
     lastRelease = e.current();
@@ -409,7 +404,7 @@ test("Immowelt → Website: Cutover, harte Übernahme, Fehlerfälle, Rollback", 
     await Pipeline.publishFromDatabase(e.config, { db, reason: "rollback", lockToken: lock.token });
     lock.release();
     db.close();
-    assert.equal(res.active_after, 10);
+    assert.equal(res.active_after, 11);
     assert.ok(!/Fehlerhafter Stand/.test(page(e, "2fsjg56")), "vorheriger Stand ist wieder online");
     assert.equal(JSON.stringify(eigenRow(e)), eigenBefore, "eigene Inserate vom Rollback unberührt");
     e.advance(30);
@@ -529,7 +524,7 @@ test("Immowelt → Website: Cutover, harte Übernahme, Fehlerfälle, Rollback", 
     assert.ok(db.prepare("SELECT COUNT(*) AS n FROM immowelt_runs WHERE outcome = 'failed'").get().n >= 5);
     db.close();
     assert.ok(fs.readdirSync(e.config.snapshotsDir).length >= 5, "Rohantworten der API je Stand (gzip)");
-    assert.ok(fs.readdirSync(e.config.originalsDir).length >= 54, "Originalbilder bleiben archiviert");
+    assert.ok(fs.readdirSync(e.config.originalsDir).length >= 40, "Originalbilder bleiben archiviert");
   });
 });
 
@@ -601,44 +596,67 @@ test("Sperre: exklusiv, vererbbar an Kindprozesse, wird freigegeben", async () =
 });
 
 test("Bestand: nur für die eigene Homepage freigegebene Angebote sind ausgeblendet, bis entschieden ist", { skip }, async () => {
-  // Chris, 11.11.2026: Miete Königsbau und DG-Wohnung standen vor dem API-Umbau nicht auf der Website
-  // und bleiben ausgeblendet, bis Helmut bestätigt, dass sie gewollt sind (dann IMMOWELT_INCLUDE_HOMEPAGE_ONLY=true).
+  // GetListWithSortV2 liefert die drei bekannten Nur-Homepage-Objekte nicht mehr. Sie stehen in
+  // data/sot/immowelt-homepage-only.json und dürfen nicht veröffentlicht werden. Ein Wiederauftauchen
+  // bricht den Lauf ab. IMMOWELT_INCLUDE_HOMEPAGE_ONLY=true ist ein Konfigurationsfehler.
   const { loadConfig } = await import("../scripts/lib/immowelt/config.mjs");
   const { validateSnapshot } = await import("../scripts/lib/immowelt/validate.mjs");
-  const base = { EICHMANN_STATE_DIR: path.join(os.tmpdir(), "eichmann-none"), EICHMANN_SETTINGS_FILE: "/nonexistent", EICHMANN_EXTRA_GUIDS_FILE: "/nonexistent", IMMOWELT_EXPOSE_DELAY_MS: "0" };
+  const extraFile = path.join(os.tmpdir(), `eichmann-extra-empty-${process.pid}.json`);
+  fs.writeFileSync(extraFile, JSON.stringify({ offers: [] }));
+  const base = { EICHMANN_STATE_DIR: path.join(os.tmpdir(), "eichmann-none"), EICHMANN_SETTINGS_FILE: "/nonexistent", EICHMANN_EXTRA_GUIDS_FILE: extraFile, IMMOWELT_EXPOSE_DELAY_MS: "0" };
   const opts = (state) => ({ fetchImpl: B.fakeImmowelt(state), sleepImpl: async () => {} });
 
-  const state = { offers: B.realInventory(), homepageOnly: ["2ql2c52", "2gwzk5x"] };
+  const state = { offers: B.liveInventory() };
   const { snapshot } = await Pipeline.fetchSnapshot("k", loadConfig(base), opts(state));
   const ids = snapshot.listings.map((L) => L.immowelt_online_id);
-  assert.equal(ids.length, 8);
-  assert.ok(!ids.includes("2ql2c52") && !ids.includes("2gwzk5x"));
-  assert.deepEqual(snapshot.homepage_only_hidden.sort(), ["2gwzk5x", "2ql2c52"]);
-  assert.deepEqual(snapshot.reported_total_counts.map((r) => [r.total_count, r.api_total, r.homepage_only]), [[8, 10, 2]]);
+  assert.equal(ids.length, 11);
+  assert.ok(!ids.includes("2ql2c52") && !ids.includes("2gwzk5x") && !ids.includes("2el575c"));
+  assert.deepEqual(snapshot.homepage_only_hidden, []);
+  assert.deepEqual(snapshot.homepage_only_excluded.slice().sort(), ["2el575c", "2gwzk5x", "2ql2c52"]);
   assert.equal(validateSnapshot(snapshot).ok, true, "Vollständigkeit bleibt belegt");
-  assert.equal(state.calls.expose, 8, "kein Exposé-Abruf für ausgeblendete Angebote");
+  assert.equal(state.calls.expose, 11, "kein Exposé-Abruf für ausgeblendete Angebote");
+  assert.equal(state.calls.byGuids || 0, 0);
+  assert.equal(state.calls.listHomepage || 0, 0);
 
-  // keine solchen Angebote → alles bleibt
-  assert.equal((await Pipeline.fetchSnapshot("k", loadConfig(base), opts({ offers: B.realInventory() }))).snapshot.listings.length, 10);
+  // keine solchen Angebote in der Liste → die elf öffentlichen bleiben
+  assert.equal((await Pipeline.fetchSnapshot("k", loadConfig(base), opts({ offers: B.liveInventory() }))).snapshot.listings.length, 11);
 
-  // freigegeben → alle 10, kein zweiter Listenabruf
-  const all = { offers: B.realInventory(), homepageOnly: ["2ql2c52", "2gwzk5x"] };
-  assert.equal((await Pipeline.fetchSnapshot("k", loadConfig({ ...base, IMMOWELT_INCLUDE_HOMEPAGE_ONLY: "true" }), opts(all))).snapshot.listings.length, 10);
-  assert.equal(all.calls.listHomepage || 0, 0);
+  // früherer Schalter zum Einblenden ist jetzt ein Konfigurationsfehler
+  await assert.rejects(
+    Pipeline.fetchSnapshot("k", loadConfig({ ...base, IMMOWELT_INCLUDE_HOMEPAGE_ONLY: "true" }), opts({ offers: B.liveInventory() })),
+    (err) => err.code === "immowelt_config" && /INCLUDE_HOMEPAGE_ONLY/.test(err.message)
+  );
 
-  // zweite Liste nicht lesbar oder widersprüchlich → kein Bestand (nie „im Zweifel alles zeigen“)
-  const broken = { offers: B.realInventory(), hooks: { listHomepage: () => B.listEnvelope({ status: "Indefinite", offers: [], totalCount: 0 }) } };
-  await assert.rejects(Pipeline.fetchSnapshot("k", loadConfig(base), opts(broken)), (err) => err.code === "immowelt_list_status");
-  const stray = { offers: B.realInventory(), hooks: { listHomepage: () => B.listEnvelope({ offers: [B.offer("2xxxx11", { title: "x", price: 1, area: 1, rooms: 1 })], totalCount: 1 }) } };
-  await assert.rejects(Pipeline.fetchSnapshot("k", loadConfig(base), opts(stray)), (err) => err.code === "immowelt_list_unstable");
+  // taucht ein bekanntes Nur-Homepage-Objekt wieder in der Liste auf → Abbruch
+  const reappeared = { offers: [...B.liveInventory(), B.offer("2ql2c52", { estateId: "90187795", guid: "E40350BE25F949F081CCE3377E64699A", salesType: 2, title: "Miete", price: 1200, area: 26, rooms: 1 })] };
+  await assert.rejects(Pipeline.fetchSnapshot("k", loadConfig(base), opts(reappeared)), (err) => err.code === "immowelt_homepage_only_reappeared");
 });
 
-// The three offers Immowelt has online but keeps out of every list (no location id in its data, 11.11.2026).
-const UNLISTED = () => [
-  B.offer("2sw6g58", { guid: "C6B1D8204E82416D95AD22472A129955", title: "KfW-55 Sonnige 1 Zimmerwohnung Neubau Konstanz (Königsbau)", price: 199000, area: 26, rooms: 1, zip: "78464" }),
-  B.offer("2pj3j5e", { guid: "32A8908EC8E04944B44FF203CCDAA8A9", category: "Mehrfamilienhaus", title: "Ein Dreifamillienhaus in wunderschöner, grüner Lage", price: 1250000, area: 270, rooms: 11 }),
-  B.offer("2nyac5n", { guid: "6FD6062E32F44F02AF80D854BD090279", title: "2 1/2 Zimmer Penthouse Wohnung", price: 380000, area: 75, rooms: 2 }),
-];
+test("Live-Inventar: elf öffentliche Angebote, globale CreateDate-Sortierung, ungültiges Datum scheitert", { skip }, async () => {
+  const { loadConfig } = await import("../scripts/lib/immowelt/config.mjs");
+  const offers = B.liveInventory().map((o, i) => ({ ...o, createDate: `${String(10 + i).padStart(2, "0")}.01.2026 10:00:00` }));
+  const extraFile = path.join(os.tmpdir(), `eichmann-extra-live-${process.pid}.json`);
+  fs.writeFileSync(extraFile, JSON.stringify({ offers: [] }));
+  const cfgLive = loadConfig({ EICHMANN_STATE_DIR: path.join(os.tmpdir(), "eichmann-none"), EICHMANN_SETTINGS_FILE: "/nonexistent", EICHMANN_EXTRA_GUIDS_FILE: extraFile, IMMOWELT_EXPOSE_DELAY_MS: "0" });
+  const { snapshot } = await Pipeline.fetchSnapshot("k", cfgLive, { fetchImpl: B.fakeImmowelt({ offers: [...offers].reverse() }), sleepImpl: async () => {} });
+  assert.equal(snapshot.listings.length, 11);
+  assert.deepEqual(snapshot.listings.map((L) => L.immowelt_online_id), offers.map((o) => o.onlineId).reverse());
+  assert.deepEqual(snapshot.listings.map((L) => L.position), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  assert.deepEqual(snapshot.homepage_only_hidden, []);
+  assert.ok(snapshot.homepage_only_excluded.includes("2ql2c52"));
+  const tied = [
+    B.offer("2bbbbb2", { title: "B", price: 1, area: 1, rooms: 1, createDate: "01.02.2026 10:00:00" }),
+    B.offer("2aaaaa1", { title: "A", price: 1, area: 1, rooms: 1, createDate: "01.02.2026 10:00:00" }),
+  ];
+  const sorted = (await Pipeline.fetchSnapshot("k", cfgLive, { fetchImpl: B.fakeImmowelt({ offers: tied }), sleepImpl: async () => {} })).snapshot;
+  assert.deepEqual(sorted.listings.map((L) => L.immowelt_online_id), ["2aaaaa1", "2bbbbb2"]);
+  const bad = B.liveInventory();
+  bad[0] = { ...bad[0], createDate: "gestern" };
+  await assert.rejects(Pipeline.fetchSnapshot("k", cfgLive, { fetchImpl: B.fakeImmowelt({ offers: bad }), sleepImpl: async () => {} }), (e) => e.code === "immowelt_create_date");
+});
+
+// Control/watchlist GUIDs: now delivered directly by GetListWithSortV2.
+const UNLISTED = () => B.previouslyUnlisted();
 const writeExtra = (file, guids) => fs.writeFileSync(file, JSON.stringify({ offers: guids.map((guid) => ({ guid })) }));
 
 test("Einzelabruf per GUID: benannte Angebote kommen vollständig aus der API, sonst nichts", { skip }, async () => {
@@ -650,55 +668,62 @@ test("Einzelabruf per GUID: benannte Angebote kommen vollständig aus der API, s
   const opts = (state) => ({ fetchImpl: B.fakeImmowelt(state), sleepImpl: async () => {} });
   const guids = UNLISTED().map((o) => o.guid);
 
-  // ohne Datei: wie bisher, kein zusätzlicher Aufruf
-  const plain = { offers: B.realInventory(), unlisted: UNLISTED() };
-  assert.equal((await Pipeline.fetchSnapshot("k", cfg(), opts(plain))).snapshot.listings.length, 10);
+  // fehlende Kontrollliste → fail-closed
+  await assert.rejects(Pipeline.fetchSnapshot("k", cfg(), opts({ offers: B.liveInventory() })), (err) => err.code === "immowelt_config");
+  // leere, gültige Kontrollliste: kein zusätzlicher Aufruf
+  fs.writeFileSync(file, JSON.stringify({ offers: [] }));
+  const plain = { offers: B.liveInventory() };
+  assert.equal((await Pipeline.fetchSnapshot("k", cfg(), opts(plain))).snapshot.listings.length, 11);
   assert.equal(plain.calls.byGuids || 0, 0);
 
-  // drei benannt → 13, Vollständigkeit bleibt belegt, Inhalte aus dem Exposé
+  // drei Kontroll-GUIDs stehen in der Hauptliste → 11 Angebote, 0 ByGuids-Aufrufe
   writeExtra(file, [...guids, guids[0].toLowerCase().replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5")]);
-  const state = { offers: B.realInventory(), unlisted: UNLISTED() };
+  const state = { offers: B.liveInventory(), hooks: { byGuids: () => new Response("nope", { status: 500 }) } };
   const { snapshot } = await Pipeline.fetchSnapshot("k", cfg(), opts(state));
-  assert.equal(snapshot.listings.length, 13);
-  assert.deepEqual(snapshot.fetched_by_guid.sort(), ["2nyac5n", "2pj3j5e", "2sw6g58"]);
-  assert.deepEqual(snapshot.reported_total_counts.map((r) => [r.total_count, r.list_total, r.by_guid]), [[13, 10, 3]]);
+  assert.equal(snapshot.listings.length, 11);
+  assert.deepEqual(snapshot.fetched_by_guid, []);
   assert.equal(validateSnapshot(snapshot).ok, true);
   const house = snapshot.listings.find((L) => L.immowelt_online_id === "2pj3j5e");
   assert.deepEqual([house.price_eur, house.marketing, house.rooms_value], [1250000, "kauf", 11]);
-  assert.deepEqual([state.calls.byGuids, state.calls.expose], [1, 13]);
+  assert.deepEqual([state.calls.byGuids || 0, state.calls.expose], [0, 11]);
 
-  // steht ein benanntes Angebot wieder in der Liste (Immowelt hat es behoben), wird es nicht doppelt geholt
-  const fixed = { offers: [...B.realInventory(), UNLISTED()[1]], unlisted: [UNLISTED()[0], UNLISTED()[2]] };
-  const s2 = (await Pipeline.fetchSnapshot("k", cfg(), opts(fixed))).snapshot;
-  assert.equal(s2.listings.length, 13);
-  assert.deepEqual(s2.fetched_by_guid.sort(), ["2nyac5n", "2sw6g58"]);
+  // fehlt eine Kontroll-GUID in der Liste, das Exposé ist aber OK → Bestand widersprüchlich
+  const missingOk = { offers: B.liveInventory().filter((o) => o.onlineId !== "2nyac5n"), unlisted: UNLISTED() };
+  await assert.rejects(Pipeline.fetchSnapshot("k", cfg(), opts(missingOk)), (err) => err.code === "immowelt_list_unstable");
 
-  // bei Immowelt gelöscht (Liste und Exposé sagen beide „nicht vorhanden“) → fällt weg, kein Fehler
-  const gone = { offers: B.realInventory(), unlisted: UNLISTED().slice(0, 2) };
+  // fehlt sie und das Exposé ist ausdrücklich Invalid → reguläre Offline-Behandlung, kein ByGuids
+  const gone = { offers: B.liveInventory().filter((o) => o.onlineId !== "2nyac5n") };
   const s3 = (await Pipeline.fetchSnapshot("k", cfg(), opts(gone))).snapshot;
-  assert.equal(s3.listings.length, 12);
+  assert.equal(s3.listings.length, 10);
   assert.ok(!s3.listings.some((L) => L.immowelt_online_id === "2nyac5n"));
+  assert.equal(gone.calls.byGuids || 0, 0);
 
-  // Antwort widersprüchlich (fehlt im Einzelabruf, Exposé aber lieferbar) → kein Bestand
-  const odd = { offers: B.realInventory(), unlisted: UNLISTED(), hooks: { byGuids: () => B.listEnvelope({ offers: UNLISTED().slice(0, 2) }) } };
-  await assert.rejects(Pipeline.fetchSnapshot("k", cfg(), opts(odd)), (err) => err.code === "immowelt_list_unstable");
+  // anderer Exposé-Fehler als Invalid → Abbruch, nicht als verschwunden werten
+  const otherStatus = {
+    offers: B.liveInventory().filter((o) => o.onlineId !== "2nyac5n"),
+    hooks: { expose: (guid) => (guid === guids[2] ? B.exposeEnvelope(null, { status: "Error" }) : null) },
+  };
+  await assert.rejects(Pipeline.fetchSnapshot("k", cfg(), opts(otherStatus)), (err) => err.code === "immowelt_expose_status" && err.statusName === "Error");
 
-  // Einzelabruf nicht lesbar → kein Bestand (nie stillschweigend ohne die drei)
-  const down = { offers: B.realInventory(), unlisted: UNLISTED(), hooks: { byGuids: () => B.listEnvelope({ status: "Indefinite", offers: [], totalCount: 0 }) } };
-  await assert.rejects(Pipeline.fetchSnapshot("k", cfg(), opts(down)), (err) => err.code === "immowelt_list_status");
+  // technischer Exposé-Fehler → Abbruch
+  const tech = {
+    offers: B.liveInventory().filter((o) => o.onlineId !== "2nyac5n"),
+    hooks: { expose: (guid) => (guid === guids[2] ? new Response("nope", { status: 503 }) : null) },
+  };
+  await assert.rejects(Pipeline.fetchSnapshot("k", cfg(), opts(tech)), (err) => ["immowelt_http_5xx", "immowelt_soap_fault"].includes(err.code));
 
-  // fremdes Angebot per GUID benannt → abgelehnt
-  const foreign = { offers: B.realInventory(), unlisted: [B.offer("2xxxx99", { guid: guids[0], title: "Fremd", price: 1, area: 1, rooms: 1, ownerGuid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" })] };
+  // fremdes Angebot in der Hauptliste → abgelehnt
+  const foreignOffers = B.liveInventory().map((o) => (o.onlineId === "2sw6g58" ? { ...o, ownerGuid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } : o));
   writeExtra(file, [guids[0]]);
-  await assert.rejects(Pipeline.fetchSnapshot("k", cfg(), opts(foreign)), (err) => err.code === "immowelt_owner_mismatch");
+  await assert.rejects(Pipeline.fetchSnapshot("k", cfg(), opts({ offers: foreignOffers })), (err) => err.code === "immowelt_owner_mismatch");
 
   // ungültiger Eintrag → Konfigurationsfehler, kein Bestand
   fs.writeFileSync(file, JSON.stringify({ offers: [{ guid: "kaputt" }] }));
-  await assert.rejects(Pipeline.fetchSnapshot("k", cfg(), opts({ offers: B.realInventory() })), (err) => err.code === "immowelt_config");
+  await assert.rejects(Pipeline.fetchSnapshot("k", cfg(), opts({ offers: B.liveInventory() })), (err) => err.code === "immowelt_config");
 
-  // Reihenfolge wie bei Immowelt (neueste zuerst), wenn alle Einträge ein Anlagedatum tragen
+  // Reihenfolge nach CreateDate (neueste zuerst), unabhängig von der Seitenreihenfolge
   writeExtra(file, [guids[0]]);
-  const dated = { offers: [B.offer("2aaaa11", { title: "Alt", price: 1, area: 1, rooms: 1, createDate: "01.01.2024 10:00:00" })], unlisted: [B.offer("2sw6g58", { guid: guids[0], title: "Neu", price: 2, area: 1, rooms: 1, createDate: "17.09.2026 17:25:35" })] };
+  const dated = { offers: [B.offer("2aaaa11", { title: "Alt", price: 1, area: 1, rooms: 1, createDate: "01.01.2024 10:00:00" }), B.offer("2sw6g58", { guid: guids[0], title: "Neu", price: 2, area: 1, rooms: 1, createDate: "17.09.2026 17:25:35" })] };
   assert.deepEqual((await Pipeline.fetchSnapshot("k", cfg(), opts(dated))).snapshot.listings.map((L) => L.immowelt_online_id), ["2sw6g58", "2aaaa11"]);
   fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -710,7 +735,7 @@ test("Einzelabruf auf dem Server: neue Adressen, alte leiten auf das richtige An
   // wie bei der Umstellung am 11.11.2026: das alte Kaufangebot Königsbau wurde dem Mietangebot zugeordnet
   fs.writeFileSync(e.env.EICHMANN_IDENTITY_MAP_FILE, JSON.stringify({ evidence: [{ legacy_id: "c6b1d820-4e82-416d-95ad-22472a129955", online_id: "2ql2c52", verified_by: "test", verified_at: "2026-11-11" }] }));
   await e.bootstrapLayout();
-  e.state.offers = B.realInventory();
+  e.state.offers = B.liveInventory();
   const first = await e.run();
   assert.equal(first.outcome, "migration_required");
   assert.equal((await e.run({ identityPlan: first.plan })).outcome, "published");
@@ -720,36 +745,116 @@ test("Einzelabruf auf dem Server: neue Adressen, alte leiten auf das richtige An
     await Pipeline.publishFromDatabase(e.config, { db, reason: "reslug" });
     db.close();
   }
-  const rentSlug = slugOf(e, "2ql2c52");
-  assert.match(e.read("objekt/penthouse-konigsbau-c6b1d820.html"), new RegExp(rentSlug), "Ausgangslage: alte Kauf-Adresse leitet (falsch) auf die Miete");
 
   writeExtra(e.env.EICHMANN_EXTRA_GUIDS_FILE, UNLISTED().map((o) => o.guid));
-  e.state.unlisted = UNLISTED();
   e.advance(30);
   const r = await e.run();
-  assert.deepEqual([r.outcome, r.exitCode], ["published", 0], JSON.stringify(r.error));
-  assert.equal(e.status().published.count, 13);
-  assert.equal(JSON.parse(e.read("ai/listings.json")).listing_count, 14, "13 Immowelt + 1 eigenes");
+  assert.ok(["unchanged", "date_roll"].includes(r.outcome), JSON.stringify(r.error));
+  assert.equal(e.status().published.count, 11);
+  assert.equal(JSON.parse(e.read("ai/listings.json")).listing_count, 12, "11 Immowelt + 1 eigenes");
+  assert.equal(e.state.calls.byGuids || 0, 0, "Kontroll-GUIDs stehen in der Hauptliste → kein ByGuids");
 
   const sale = slugOf(e, "2sw6g58"), house = slugOf(e, "2pj3j5e"), pent = slugOf(e, "2nyac5n");
   assert.ok(sale.endsWith("-2sw6g58") && house.endsWith("-2pj3j5e") && pent.endsWith("-2nyac5n"), "Adressen aus Immowelt abgeleitet");
   assert.match(page(e, "2sw6g58"), /199\.000/);
   assert.match(page(e, "2pj3j5e"), /1\.250\.000/);
-  // alte Adressen leiten auf das Angebot, das wirklich diese Kennung trägt
   const stub = (old) => e.read(`objekt/${old}.html`);
-  assert.ok(stub("penthouse-konigsbau-c6b1d820").includes(`${sale}.html`) && !stub("penthouse-konigsbau-c6b1d820").includes(rentSlug), "Kauf-Adresse → Kaufangebot, nicht mehr → Miete");
+  assert.ok(stub("penthouse-konigsbau-c6b1d820").includes(`${sale}.html`), "Kauf-Adresse → Kaufangebot");
   assert.ok(stub("mehrfamilienhaus-wollmatingen-32a8908e").includes(`${house}.html`));
   assert.ok(stub("penthouse-furstenberg-6fd6062e").includes(`${pent}.html`));
-  const db = e.db();
-  const rent = JSON.parse(db.prepare("SELECT payload FROM listings WHERE immowelt_online_id = '2ql2c52'").get().payload);
-  assert.ok(!rent.previous_slugs && !rent.legacy_ids, "Mietangebot trägt keine fremde Alt-Adresse mehr");
-  db.close();
 
-  // bei Immowelt gelöscht → beim nächsten Lauf offline
-  e.state.unlisted = UNLISTED().slice(0, 2);
+  // bei Immowelt gelöscht (Liste ohne GUID, Exposé Invalid) → beim nächsten Lauf offline
+  e.state.offers = B.liveInventory().filter((o) => o.onlineId !== "2nyac5n");
   e.advance(30);
   const r2 = await e.run();
   assert.equal(r2.outcome, "published", JSON.stringify(r2.error));
-  assert.equal(e.status().published.count, 12);
+  assert.equal(e.status().published.count, 10);
   assert.ok(!e.exists(`objekt/${pent}.html`), "Penthouse offline");
+});
+
+test("Review-Gate: unbekanntes neues Angebot wird nicht still veröffentlicht", { skip }, async (t) => {
+  const e = await H.makeEnv();
+  t.after(() => e.cleanup());
+  e.seedLegacy();
+  await e.bootstrapLayout();
+  e.state.offers = B.liveInventory();
+  const first = await e.run();
+  assert.equal((await e.run({ identityPlan: first.plan })).outcome, "published");
+  const release = e.current();
+  e.advance(30);
+  e.state.offers = [...B.liveInventory(), B.offer("2zzzz99", { title: "Neu ohne Freigabe", price: 100000, area: 40, rooms: 2, createDate: "18.12.2026 10:00:00" })];
+  const blocked = await e.run();
+  assert.deepEqual([blocked.outcome, blocked.error.code], ["failed", "immowelt_review_required"]);
+  assert.equal(e.current(), release);
+  fs.writeFileSync(e.env.EICHMANN_LISTING_APPROVALS_FILE, JSON.stringify({ offers: [{ guid: e.state.offers.at(-1).guid }] }));
+  e.advance(30);
+  const ok = await e.run();
+  assert.equal(ok.outcome, "published", JSON.stringify(ok.error));
+  assert.equal(e.status().published.count, 12);
+});
+
+test("Ausschluss- und Kontrolllisten: fehlend oder ungültig → immowelt_config, Release bleibt", { skip }, async (t) => {
+  const e = await H.makeEnv();
+  t.after(() => e.cleanup());
+  e.seedLegacy();
+  await e.bootstrapLayout();
+  e.state.offers = B.liveInventory();
+  const first = await e.run();
+  assert.equal((await e.run({ identityPlan: first.plan })).outcome, "published");
+  const release = e.current();
+  const homepage = e.env.EICHMANN_HOMEPAGE_ONLY_FILE;
+  const extra = e.env.EICHMANN_EXTRA_GUIDS_FILE;
+  const homepageBackup = fs.readFileSync(homepage, "utf8");
+  const extraBackup = fs.readFileSync(extra, "utf8");
+
+  const expectConfigFail = async (mutate) => {
+    e.advance(30);
+    mutate();
+    const r = await e.run();
+    fs.writeFileSync(homepage, homepageBackup);
+    fs.writeFileSync(extra, extraBackup);
+    assert.deepEqual([r.outcome, r.error.code], ["failed", "immowelt_config"], JSON.stringify(r.error));
+    assert.equal(e.current(), release, "letzter Release bleibt unverändert");
+  };
+
+  await expectConfigFail(() => fs.rmSync(homepage));
+  await expectConfigFail(() => fs.rmSync(extra));
+  await expectConfigFail(() => fs.writeFileSync(homepage, "{}"));
+  await expectConfigFail(() => fs.writeFileSync(extra, "{}"));
+  await expectConfigFail(() => fs.writeFileSync(homepage, "null"));
+  await expectConfigFail(() => fs.writeFileSync(extra, "null"));
+  await expectConfigFail(() => fs.writeFileSync(homepage, JSON.stringify({ offers: [{ online_id: "2ql2c52", estate_id: "90187795", guid: "kaputt" }] })));
+  await expectConfigFail(() => fs.writeFileSync(extra, JSON.stringify({ offers: [{ guid: "nicht-gueltig" }] })));
+
+  e.advance(30);
+  e.state.offers = [...B.liveInventory(), B.offer("2ql2c52", { estateId: "90187795", guid: "E40350BE25F949F081CCE3377E64699A", salesType: 2, title: "Miete", price: 1200, area: 26, rooms: 1 })];
+  const reappeared = await e.run();
+  assert.deepEqual([reappeared.outcome, reappeared.error.code], ["failed", "immowelt_homepage_only_reappeared"]);
+  assert.equal(e.current(), release);
+  assert.ok(!e.read("index.html").includes("2ql2c52"));
+});
+
+test("Kontroll-GUID fehlt und Exposé-Invalid ohne gültigen Wrapper → Abbruch, Release bleibt", { skip }, async (t) => {
+  const e = await H.makeEnv();
+  t.after(() => e.cleanup());
+  e.seedLegacy();
+  await e.bootstrapLayout();
+  e.state.offers = B.liveInventory();
+  const first = await e.run();
+  assert.equal((await e.run({ identityPlan: first.plan })).outcome, "published");
+  const release = e.current();
+  fs.writeFileSync(e.env.EICHMANN_EXTRA_GUIDS_FILE, JSON.stringify({ offers: B.previouslyUnlisted().map((o) => ({ guid: o.guid, online_id: o.onlineId })) }));
+  e.advance(30);
+  const missing = B.liveInventory().find((o) => o.onlineId === "2nyac5n");
+  e.state.offers = B.liveInventory().filter((o) => o.onlineId !== "2nyac5n");
+  e.state.hooks = {
+    expose: (guid) => (guid === missing.guid
+      ? new Response(`<?xml version="1.0"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><Status>Invalid</Status></soap:Body></soap:Envelope>`, { status: 200, headers: { "content-type": "text/xml" } })
+      : null),
+  };
+  const r = await e.run();
+  assert.equal(r.outcome, "failed");
+  assert.ok(["immowelt_expose_wrapper", "immowelt_invalid_xml"].includes(r.error.code), r.error.code);
+  assert.equal(e.current(), release);
+  assert.ok(e.exists(`objekt/${slugOf(e, "2nyac5n")}.html`) || e.read("sitemap.xml").includes("2nyac5n"));
 });

@@ -1,22 +1,30 @@
 /**
  * Immowelt SOAP API – read-only transport and response parsing.
  *
- *   EstateService.GetListCustomerProjects   list of the customer's active offers (paged)
+ *   EstateService.GetListWithSortV2           list of the customer's active offers (paged)
  *   EstateExpose.GetEstateExposeByEstateGuid  full exposé (XmlExpose) of one offer
  *
  * Nothing in this module writes to Immowelt. The API key travels in the SOAP header only and
  * never appears in errors, logs or return values.
+ *
+ * GetListCustomerProjects / GetListCustomerProjectsV2 were shut down by Immowelt and are not
+ * used, not retried and not used as a fallback.
  */
 import { parseXml, XmlError, child, childrenNamed, descendants, firstDescendant, textContent, attr, attributes, elements } from "./xml.mjs";
 import { normalizeGuid, normalizeOnlineId, normalizeEstateId } from "./identity.mjs";
 
 export const ESTATE_SERVICE_URL = "https://api.immowelt.de/WebServices/EstateService.asmx";
 export const ESTATE_EXPOSE_URL = "https://api.immowelt.de/WebServices/EstateExpose.asmx";
-export const ACTION_LIST = "http://immowelt.de/services/GetListCustomerProjects";
+export const ACTION_LIST = "http://immowelt.de/services/GetListWithSortV2";
 export const ACTION_EXPOSE = "http://immowelt.de/GetEstateExposeByEstateGuid";
 export const ACTION_BY_GUIDS = "http://immowelt.de/services/GetListByEstateGuids";
 const NS_SERVICES = "http://immowelt.de/services";
 const NS_EXPOSE = "http://immowelt.de/";
+
+const LIST_METHOD = "GetListWithSortV2";
+const BY_GUIDS_METHOD = "GetListByEstateGuids";
+const KNOWN_DEPRECATION_RE = /GetListCustomerProjects(?:V2)? is deprecated and no longer served\.?/i;
+const CREATE_DATE_RE = /^(\d{2})\.(\d{2})\.(\d{4}) (\d{2}):(\d{2}):(\d{2})$/;
 
 export class ImmoweltError extends Error {
   constructor(code, message, extra = {}) {
@@ -37,10 +45,11 @@ function xmlEscape(s) {
 }
 
 /**
- * Element order follows the WSDL sequence (GeoID, parameter, ls, IncludeIwObj, CurrentPage,
- * PageSize, Intranet). Without GeoID the service answers Status=UnknownLocation.
+ * Element order follows the live WSDL sequence of GetListWithSortV2:
+ * GeoID, parameter (optional, omitted), CurrentPage, PageSize, ls, UseBigImage.
+ * Without GeoID the service answers Status=UnknownLocation.
  */
-export function buildListEnvelope(apiKey, { geoId = 108, page = 1, pageSize = 50, sort = "createdatedesc", includeIwObj = true } = {}) {
+export function buildListEnvelope(apiKey, { geoId = 108, page = 1, pageSize = 50, sort = "createdatedesc", useBigImage = false } = {}) {
   const g = Number(geoId);
   const p = Number(page);
   const s = Number(pageSize);
@@ -55,18 +64,18 @@ export function buildListEnvelope(apiKey, { geoId = 108, page = 1, pageSize = 50
     </tns:ListAuthenticationHeader>
   </soap:Header>
   <soap:Body>
-    <tns:GetListCustomerProjects>
+    <tns:GetListWithSortV2>
       <tns:GeoID>${g}</tns:GeoID>
-      <tns:ls>${sort}</tns:ls>
-      <tns:IncludeIwObj>${includeIwObj === false ? "false" : "true"}</tns:IncludeIwObj>
       <tns:CurrentPage>${p}</tns:CurrentPage>
       <tns:PageSize>${s}</tns:PageSize>
-    </tns:GetListCustomerProjects>
+      <tns:ls>${sort}</tns:ls>
+      <tns:UseBigImage>${useBigImage === true ? "true" : "false"}</tns:UseBigImage>
+    </tns:GetListWithSortV2>
   </soap:Body>
 </soap:Envelope>`;
 }
 
-/** List entries for explicitly named offers (GetListByEstateGuids) – same entry shape as the list. */
+/** Optional diagnostic helper – never used to merge offers into the production inventory. */
 export function buildByGuidsEnvelope(apiKey, guids) {
   const clean = (guids || []).map((g) => String(g).replace(/-/g, "").toUpperCase());
   if (!clean.length || clean.some((g) => !/^[0-9A-F]{32}$/.test(g))) throw new ImmoweltError("immowelt_config", "GUID-Liste ungültig");
@@ -106,9 +115,63 @@ export function buildExposeEnvelope(apiKey, estateGuid) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const RETRYABLE = new Set(["immowelt_timeout", "immowelt_network", "immowelt_http_5xx", "immowelt_throttled", "immowelt_truncated"]);
 
+function isRetryable(err) {
+  if (!(err instanceof ImmoweltError)) return false;
+  if (RETRYABLE.has(err.code)) return true;
+  // Generic SOAP faults on HTTP 5xx are treated as transient server errors.
+  return err.code === "immowelt_soap_fault" && Number(err.status) >= 500 && Number(err.status) <= 599;
+}
+
+/**
+ * Parse CreateDate as delivered by Immowelt: "DD.MM.YYYY HH:mm:ss".
+ * Returns epoch millis, or null when the value is missing or not exactly that format.
+ */
+export function parseCreateDate(value) {
+  const m = CREATE_DATE_RE.exec(String(value ?? "").trim());
+  if (!m) return null;
+  const day = Number(m[1]);
+  const month = Number(m[2]);
+  const year = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) return null;
+  const utc = Date.UTC(year, month - 1, day, hour, minute, second);
+  const check = new Date(utc);
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) return null;
+  return utc;
+}
+
+function soapFaultText(xml) {
+  const raw = String(xml || "");
+  if (!/<(?:\w+:)?Fault\b/i.test(raw)) return null;
+  try {
+    const root = parseXml(raw);
+    const body = child(root, "Body") || root;
+    const fault = child(body, "Fault") || firstDescendant(root, "Fault");
+    if (!fault) return "";
+    return textContent(firstDescendant(fault, "faultstring") || firstDescendant(fault, "Text") || fault).trim().slice(0, 300);
+  } catch {
+    const m = /<(?:\w+:)?faultstring\b[^>]*>([^<]{0,300})/i.exec(raw);
+    return m ? m[1].trim() : "";
+  }
+}
+
+function classifySoapFault(reason, status) {
+  const text = String(reason || "").trim();
+  if (/access denied|apikey/i.test(text)) {
+    return new ImmoweltError("immowelt_access_denied", "Immowelt hat den API-Schlüssel abgelehnt.", status != null ? { status } : {});
+  }
+  if (KNOWN_DEPRECATION_RE.test(text)) {
+    return new ImmoweltError("immowelt_method_deprecated", "GetListCustomerProjects is deprecated and no longer served.", status != null ? { status } : {});
+  }
+  // Unknown raw server fault details never leave this function.
+  return new ImmoweltError("immowelt_soap_fault", "Immowelt meldet einen SOAP-Fehler.", status != null ? { status } : {});
+}
+
 /**
  * One SOAP POST with timeout, bounded size and retries (exponential backoff + jitter).
- * Auth failures and 4xx are never retried.
+ * Auth failures, 4xx and recognized deprecation faults are never retried.
  */
 export async function soapCall(url, action, envelope, opts = {}) {
   const {
@@ -131,7 +194,7 @@ export async function soapCall(url, action, envelope, opts = {}) {
       return await soapOnce(url, action, envelope, { fetchImpl, timeoutMs, maxBytes });
     } catch (err) {
       lastErr = err;
-      if (!(err instanceof ImmoweltError) || !RETRYABLE.has(err.code)) throw err;
+      if (!isRetryable(err)) throw err;
     }
   }
   lastErr.attempts = retries + 1;
@@ -162,15 +225,19 @@ async function soapOnce(url, action, envelope, { fetchImpl, timeoutMs, maxBytes 
     clearTimeout(timer);
   }
   if (text.length > maxBytes) throw new ImmoweltError("immowelt_response_too_large", "Immowelt-Antwort überschreitet die Größenbegrenzung.");
-  // Only where the API itself speaks (error status, SOAP fault, Status element) – never inside offer texts.
-  const voice = !res.ok || /<(?:\w+:)?Fault\b/i.test(text) ? text.slice(0, 20000) : (text.match(/<(?:\w+:)?Status\b[^>]*>[^<]{0,200}/gi) || []).join(" ");
+
+  // Parse SOAP faults BEFORE falling back to generic HTTP status errors (HTTP 500 and HTTP 200).
+  const faultReason = soapFaultText(text);
+  if (faultReason != null) throw classifySoapFault(faultReason, res.status);
+
+  // Only where the API itself speaks (error status, Status element) – never inside offer texts.
+  const voice = !res.ok ? text.slice(0, 20000) : (text.match(/<(?:\w+:)?Status\b[^>]*>[^<]{0,200}/gi) || []).join(" ");
   const denied = /Access denied|ApiKey[^<]{0,40}(invalid|ungültig)|Unauthori[sz]ed/i.test(voice);
   if (res.status === 401 || res.status === 403 || denied) {
     throw new ImmoweltError("immowelt_access_denied", "Immowelt hat den API-Schlüssel abgelehnt.", { status: res.status });
   }
   if (res.status === 429) throw new ImmoweltError("immowelt_throttled", "Immowelt-API drosselt Anfragen (HTTP 429).", { status: 429 });
   if (res.status >= 500) {
-    // the server's fault text is not passed on: it is public via the status file and could quote the request
     throw new ImmoweltError("immowelt_http_5xx", `Immowelt-API antwortete mit HTTP ${res.status}.`, { status: res.status });
   }
   if (!res.ok) throw new ImmoweltError("immowelt_http_error", `Immowelt-API antwortete mit HTTP ${res.status}.`, { status: res.status });
@@ -194,8 +261,7 @@ function parseSoap(xml) {
   const fault = child(body, "Fault");
   if (fault) {
     const reason = textContent(firstDescendant(fault, "faultstring") || firstDescendant(fault, "Text") || fault).trim().slice(0, 300);
-    if (/access denied|apikey/i.test(reason)) throw new ImmoweltError("immowelt_access_denied", "Immowelt hat den API-Schlüssel abgelehnt.");
-    throw new ImmoweltError("immowelt_soap_fault", `Immowelt meldet einen SOAP-Fehler: ${reason || "ohne Text"}`);
+    throw classifySoapFault(reason);
   }
   return body;
 }
@@ -223,13 +289,24 @@ function intOrNull(node) {
   return /^\d+$/.test(t) ? Number(t) : null;
 }
 
-/**
- * Parse one page of GetListCustomerProjects.
- * Strict: a property without the three valid ids fails the whole page (never dropped silently).
- */
-export function parseListResponse(xml) {
-  const body = parseSoap(xml);
-  const result = firstDescendant(body, "GetListCustomerProjectsResult") || firstDescendant(body, "GetListCustomerProjectsResponse") || body;
+function listResultNode(body, method) {
+  const responseName = `${method}Response`;
+  const resultName = `${method}Result`;
+  const response = firstDescendant(body, responseName);
+  const result = response ? firstDescendant(response, resultName) : null;
+  if (!response || !result) {
+    const other = ["GetListCustomerProjects", "GetListCustomerProjectsV2", "GetListWithSort", "GetListWithSortV2", "GetListByEstateGuids", "GetList"]
+      .filter((name) => name !== method)
+      .find((name) => firstDescendant(body, `${name}Response`) || firstDescendant(body, `${name}Result`));
+    if (other) {
+      throw new ImmoweltError("immowelt_list_wrapper", `Listenantwort gehört zu ${other}, erwartet wurde ${method}.`);
+    }
+    throw new ImmoweltError("immowelt_list_wrapper", `Listenantwort ohne ${responseName}/${resultName}.`);
+  }
+  return result;
+}
+
+function parsePropertyList(result) {
   const status = textContent(firstDescendant(result, "Status")).trim();
   if (!status) throw new ImmoweltError("immowelt_list_status", "Listenantwort ohne Status.");
   if (status !== "OK" && status !== "NoData") {
@@ -275,10 +352,29 @@ export function parseListResponse(xml) {
   return { status, totalCount, pageSize, currentPage, properties };
 }
 
+/**
+ * Parse one page of GetListWithSortV2.
+ * Strict: a property without the three valid ids fails the whole page (never dropped silently).
+ * Wrappers of any other list method are rejected.
+ */
+export function parseListResponse(xml, { method = LIST_METHOD } = {}) {
+  const body = parseSoap(xml);
+  const result = listResultNode(body, method);
+  return parsePropertyList(result);
+}
+
+export function parseByGuidsResponse(xml) {
+  return parseListResponse(xml, { method: BY_GUIDS_METHOD });
+}
+
 /** Parse GetEstateExposeByEstateGuid → the <expose> element (XmlExpose is XML inside a string). */
 export function parseExposeResponse(xml) {
   const body = parseSoap(xml);
-  const result = firstDescendant(body, "GetEstateExposeByEstateGuidResult") || firstDescendant(body, "GetEstateExposeByEstateGuidResponse") || body;
+  const response = firstDescendant(body, "GetEstateExposeByEstateGuidResponse");
+  const result = response ? firstDescendant(response, "GetEstateExposeByEstateGuidResult") : null;
+  if (!response || !result) {
+    throw new ImmoweltError("immowelt_expose_wrapper", "Exposé-Antwort ohne GetEstateExposeByEstateGuidResponse/GetEstateExposeByEstateGuidResult.");
+  }
   const status = textContent(firstDescendant(result, "Status")).trim();
   if (status !== "OK") {
     throw new ImmoweltError("immowelt_expose_status", `Immowelt-Exposé nicht lieferbar (Status ${status || "fehlt"}).`, { statusName: status || null });
@@ -298,7 +394,7 @@ export function parseExposeResponse(xml) {
  *     while we were reading → the whole inventory is re-read; it never yields a partial result.
  */
 export async function fetchInventory(apiKey, opts = {}) {
-  const { geoId = 108, pageSize = 50, sort = "createdatedesc", includeIwObj = true, maxAttempts = 3, hardPageCap = 200, call = soapCall, soap = {}, onPage = null } = opts;
+  const { geoId = 108, pageSize = 50, sort = "createdatedesc", maxAttempts = 3, hardPageCap = 200, call = soapCall, soap = {}, onPage = null } = opts;
   let lastErr = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
@@ -306,7 +402,7 @@ export async function fetchInventory(apiKey, opts = {}) {
       const byGuid = new Map();
       let total = null;
       for (let page = 1; page <= hardPageCap; page++) {
-        const xml = await call(ESTATE_SERVICE_URL, ACTION_LIST, buildListEnvelope(apiKey, { geoId, page, pageSize, sort, includeIwObj }), soap);
+        const xml = await call(ESTATE_SERVICE_URL, ACTION_LIST, buildListEnvelope(apiKey, { geoId, page, pageSize, sort, useBigImage: false }), soap);
         const parsed = parseListResponse(xml);
         pages.push({ page, xml, count: parsed.properties.length, totalCount: parsed.totalCount });
         if (onPage) onPage({ geoId, page, count: parsed.properties.length, totalCount: parsed.totalCount });

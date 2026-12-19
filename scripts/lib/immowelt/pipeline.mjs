@@ -21,11 +21,10 @@ import { openDb, exportListingsDocument, setMeta } from "../db.mjs";
 import { readImmoweltCredentials } from "../immowelt-secrets.mjs";
 import { loadConfig, berlinDate, utcStamp } from "./config.mjs";
 import { acquireLock, LockBusyError } from "./lock.mjs";
-import { fetchInventory, fetchExpose, soapCall, parseListResponse, buildByGuidsEnvelope, ImmoweltError, ESTATE_SERVICE_URL, ACTION_BY_GUIDS } from "./soap.mjs";
-import { attr, child } from "./xml.mjs";
+import { fetchInventory, fetchExpose, soapCall, parseCreateDate, ImmoweltError } from "./soap.mjs";
 import { buildSnapshot, snapshotFingerprint, stableJson } from "./normalize.mjs";
 import { validateSnapshot, classifyChange, needsConfirmation, confirmationState } from "./validate.mjs";
-import { planLegacyMigration, normalizeGuid } from "./identity.mjs";
+import { planLegacyMigration, normalizeGuid, normalizeOnlineId, normalizeEstateId } from "./identity.mjs";
 import { ensureMedia, gcMedia } from "./media.mjs";
 import { applySnapshot, archiveSnapshot, backupDatabase, getState, pendingLegacyRows, publishedApiListings, pruneFiles, recordRun, setJsonMeta, touchCheckedDate } from "./store.mjs";
 import { readStatus, writeStatus, writeJsonAtomic, notifySinks, STATUS_SCHEMA } from "./status.mjs";
@@ -55,112 +54,176 @@ function loadManualEvidence(config) {
   }
 }
 
-/** GUIDs named in data/sot/immowelt-extra-guids.json (pointers only, no content). Missing file = none. */
-export function readExtraGuids(file) {
+function readRequiredListFile(file, label) {
+  let text;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch {
+    throw new ImmoweltError("immowelt_config", `${label} fehlt oder ist nicht lesbar (${path.basename(file)}).`);
+  }
   let doc;
   try {
-    doc = JSON.parse(fs.readFileSync(file, "utf8"));
-  } catch (err) {
-    if (err.code === "ENOENT") return [];
-    throw new ImmoweltError("immowelt_config", `Zusatzliste nicht lesbar (${path.basename(file)}): ${err.message}`);
+    doc = JSON.parse(text);
+  } catch {
+    throw new ImmoweltError("immowelt_config", `${label} ist kein gültiges JSON (${path.basename(file)}).`);
   }
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+    throw new ImmoweltError("immowelt_config", `${label} hat keine gültige Objektstruktur (${path.basename(file)}).`);
+  }
+  if (!Array.isArray(doc.offers)) {
+    throw new ImmoweltError("immowelt_config", `${label}: offers muss eine Liste sein (${path.basename(file)}).`);
+  }
+  return doc;
+}
+
+/** GUIDs named in data/sot/immowelt-extra-guids.json (control/watchlist). Missing or invalid file fails closed. */
+export function readExtraGuids(file) {
+  const doc = readRequiredListFile(file, "Kontrollliste");
   const out = [];
-  for (const o of doc.offers || []) {
+  for (const o of doc.offers) {
     const g = normalizeGuid(o?.guid);
-    if (!g) throw new ImmoweltError("immowelt_config", `Zusatzliste (${path.basename(file)}): ungültige GUID.`);
+    if (!g) throw new ImmoweltError("immowelt_config", `Kontrollliste (${path.basename(file)}): ungültige GUID.`);
+    const onlineRaw = o?.online_id ?? o?.onlineId;
+    if (onlineRaw != null && String(onlineRaw).trim() !== "" && !normalizeOnlineId(String(onlineRaw))) {
+      throw new ImmoweltError("immowelt_config", `Kontrollliste (${path.basename(file)}): ungültige Online-ID.`);
+    }
     if (!out.includes(g)) out.push(g);
   }
   return out;
 }
 
+/** Known homepage-only offers that must never be published. Missing or invalid file fails closed. */
+export function readHomepageOnly(file) {
+  const doc = readRequiredListFile(file, "Homepage-Ausschlussliste");
+  const out = [];
+  for (const o of doc.offers) {
+    const guid = normalizeGuid(o?.guid);
+    const onlineId = normalizeOnlineId(o?.online_id || o?.onlineId);
+    const estateId = normalizeEstateId(o?.estate_id || o?.estateId);
+    if (!guid || !onlineId || !estateId) {
+      throw new ImmoweltError("immowelt_config", `Homepage-Ausschlussliste (${path.basename(file)}): unvollständiger oder ungültiger Eintrag.`);
+    }
+    out.push({ guid, onlineId, estateId });
+  }
+  return out;
+}
+
+function readOptionalJsonFile(file, label) {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (err) {
+    if (err.code === "ENOENT") return null;
+    throw new ImmoweltError("immowelt_config", `${label} nicht lesbar (${path.basename(file)}): ${err.message}`);
+  }
+}
+
+/** GUIDs explicitly approved for first publication. Missing file = none. */
+export function readListingApprovals(file) {
+  const doc = readOptionalJsonFile(file, "Freigabeliste");
+  if (!doc) return [];
+  const out = [];
+  for (const o of doc.offers || []) {
+    const g = normalizeGuid(typeof o === "string" ? o : o?.guid);
+    if (!g) throw new ImmoweltError("immowelt_config", `Freigabeliste (${path.basename(file)}): ungültige GUID.`);
+    if (!out.includes(g)) out.push(g);
+  }
+  return out;
+}
+
+function requireProfileGuid(config) {
+  const guid = normalizeGuid(config.profileGuid);
+  if (!guid) throw new ImmoweltError("immowelt_config", "Anbieter-Kennung (IMMOWELT_PROFILE_GUID) fehlt oder ist ungültig.");
+  return guid;
+}
+
+function assertHomepageOnlyAbsent(properties, excluded) {
+  if (!excluded.length) return;
+  const hits = [];
+  for (const p of properties) {
+    const guid = normalizeGuid(p.guid);
+    const onlineId = String(p.onlineId || "").toLowerCase();
+    const estateId = String(p.estateId || "");
+    const hit = excluded.find((e) => e.guid === guid || e.onlineId === onlineId || e.estateId === estateId);
+    if (hit) hits.push(hit.onlineId);
+  }
+  if (hits.length) {
+    throw new ImmoweltError(
+      "immowelt_homepage_only_reappeared",
+      `Nur-Homepage-Angebot erneut in der API-Liste (${[...new Set(hits)].join(", ")}). Veröffentlichung abgebrochen, letzter vollständiger Stand bleibt.`
+    );
+  }
+}
+
+/** Validate CreateDate on every list entry and sort the full inventory newest first. */
+export function sortInventoryByCreateDate(properties) {
+  const decorated = properties.map((p) => {
+    const raw = p.attrs?.CreateDate ?? p.attrs?.createdate ?? "";
+    const at = parseCreateDate(raw);
+    if (at == null) {
+      throw new ImmoweltError("immowelt_create_date", `Angebot ${p.onlineId}: CreateDate fehlt oder ist ungültig.`, { onlineId: p.onlineId });
+    }
+    return { p, at, onlineId: String(p.onlineId || "").toLowerCase() };
+  });
+  decorated.sort((a, b) => b.at - a.at || (a.onlineId < b.onlineId ? -1 : a.onlineId > b.onlineId ? 1 : 0));
+  return decorated.map((d) => d.p);
+}
+
 /** Read the API completely. Throws on anything that is not a complete, consistent answer. */
 export async function fetchSnapshot(apiKey, config, { fetchImpl = globalThis.fetch, sleepImpl = sleep, now = new Date(), log = () => {} } = {}) {
+  if (config.includeHomepageOnly) {
+    throw new ImmoweltError("immowelt_config", "IMMOWELT_INCLUDE_HOMEPAGE_ONLY=true wird nicht unterstützt. GetListWithSortV2 liefert die öffentlichen Angebote; Nur-Homepage-Objekte bleiben ausgeschlossen.");
+  }
+  const profileGuid = requireProfileGuid(config);
   const soap = { ...config.soap, fetchImpl, sleepImpl, onRetry: ({ attempt, code }) => log(`Immowelt-Abruf wird wiederholt (Versuch ${attempt + 1}, ${code}).`) };
   const call = (url, action, envelope) => soapCall(url, action, envelope, soap);
+  const excluded = readHomepageOnly(config.homepageOnlyFile);
   const inventories = [];
   for (const geoId of config.geoIds) {
     const full = await fetchInventory(apiKey, { geoId, pageSize: config.pageSize, sort: config.listSort, call });
-    if (config.includeHomepageOnly) {
-      inventories.push(full);
-      continue;
+    const seen = new Set();
+    for (const p of full.properties) {
+      if (seen.has(p.guid)) throw new ImmoweltError("immowelt_list_unstable", `Angebot ${p.onlineId} mehrfach in der Liste.`);
+      seen.add(p.guid);
     }
-    // The list also delivers offers that Immowelt releases for the customer's own homepage only
-    // ("Projekt extern", not public on immowelt.de). The same list without IncludeIwObj names exactly
-    // those. They are hidden until it is decided that they belong on the website
-    // (IMMOWELT_INCLUDE_HOMEPAGE_ONLY=true shows them).
-    const own = await fetchInventory(apiKey, { geoId, pageSize: config.pageSize, sort: config.listSort, includeIwObj: false, call });
-    const ownGuids = new Set(own.properties.map((p) => p.guid));
-    const fullGuids = new Set(full.properties.map((p) => p.guid));
-    const stray = own.properties.filter((p) => !fullGuids.has(p.guid));
-    if (stray.length) {
-      throw new ImmoweltError("immowelt_list_unstable", `Homepage-Liste nennt ${stray.length} Angebot(e), die im Gesamtbestand fehlen (${stray.map((p) => p.onlineId).join(", ")}).`);
-    }
-    const excluded = full.properties.filter((p) => ownGuids.has(p.guid)).map((p) => p.onlineId);
-    if (excluded.length) log(`Immowelt: ${excluded.length} Angebot(e) nur für die eigene Homepage freigegeben – ausgeblendet (${excluded.join(", ")}).`);
-    inventories.push({ ...full, properties: full.properties.filter((p) => !ownGuids.has(p.guid)), totalCount: full.totalCount - excluded.length, apiTotal: full.totalCount, homepageOnly: excluded, extraPages: own.pages });
+    assertHomepageOnlyAbsent(full.properties, excluded);
+    const sorted = sortInventoryByCreateDate(full.properties);
+    inventories.push({
+      ...full,
+      properties: sorted,
+      homepageOnly: [],
+      homepageOnlyExcluded: excluded.map((e) => e.onlineId),
+    });
   }
   const exposes = new Map();
   const raw = {
-    lists: inventories.flatMap((inv) => [
-      ...inv.pages.map((p) => ({ geo_id: inv.geoId, page: p.page, xml: p.xml })),
-      ...(inv.extraPages || []).map((p) => ({ geo_id: `${inv.geoId}-homepage`, page: p.page, xml: p.xml })),
-    ]),
+    lists: inventories.flatMap((inv) => inv.pages.map((p) => ({ geo_id: inv.geoId, page: p.page, xml: p.xml }))),
     exposes: [],
   };
 
-  // Offers that are online on Immowelt but missing in every list of the API (no location id in
-  // Immowelt's data) are named in data/sot/immowelt-extra-guids.json and fetched by their GUID.
-  // Only the pointer is ours; whether the offer exists and everything it says comes from the API.
+  // Watchlist: every tracked GUID must already be in the main list. GetListByEstateGuids is not
+  // called. A missing GUID is checked only via the exposé.
   const listed = new Set(inventories.flatMap((inv) => inv.properties.map((p) => normalizeGuid(p.guid))));
-  const wanted = readExtraGuids(config.extraGuidsFile).filter((g) => !listed.has(g));
-  const byGuid = new Set();
-  if (wanted.length && inventories.length) {
-    if (!config.profileGuid) throw new ImmoweltError("immowelt_config", "Einzelabruf per GUID braucht die Anbieter-Kennung (IMMOWELT_PROFILE_GUID).");
-    const xml = await call(ESTATE_SERVICE_URL, ACTION_BY_GUIDS, buildByGuidsEnvelope(apiKey, wanted));
-    const parsed = parseListResponse(xml);
-    raw.lists.push({ geo_id: "guids", page: 1, xml });
-    const got = parsed.properties.filter((p) => wanted.includes(normalizeGuid(p.guid)));
-    if (got.length !== parsed.properties.length || new Set(got.map((p) => normalizeGuid(p.guid))).size !== got.length) {
-      throw new ImmoweltError("immowelt_list_unstable", "Einzelabruf per GUID lieferte nicht angefragte oder doppelte Angebote.");
-    }
-    // Not delivered = gone, but only when the exposé says so too (two independent answers, never a silent drop).
-    for (const guid of wanted.filter((g) => !got.some((p) => normalizeGuid(p.guid) === g))) {
-      let stillThere = true;
-      try {
-        await fetchExpose(apiKey, guid, { call });
-      } catch (err) {
-        if (!(err instanceof ImmoweltError) || err.code !== "immowelt_expose_status") throw err;
-        stillThere = false;
+  const watched = readExtraGuids(config.extraGuidsFile);
+  for (const guid of watched.filter((g) => !listed.has(g))) {
+    try {
+      await fetchExpose(apiKey, guid, { call });
+      throw new ImmoweltError("immowelt_list_unstable", `Kontroll-GUID ${guid.slice(0, 8)} fehlt in der Hauptliste, das Exposé ist aber lieferbar.`);
+    } catch (err) {
+      if (err instanceof ImmoweltError && err.code === "immowelt_list_unstable") throw err;
+      if (err instanceof ImmoweltError && err.code === "immowelt_expose_status" && err.statusName === "Invalid") {
+        log(`Immowelt: kontrolliertes Angebot ${guid.slice(0, 8)}… ist bei Immowelt nicht mehr vorhanden – offline.`);
+        continue;
       }
-      if (stillThere) throw new ImmoweltError("immowelt_list_unstable", `Einzelabruf: Angebot ${guid.slice(0, 8)} fehlt in der Antwort, das Exposé ist aber lieferbar.`);
-      log(`Immowelt: per GUID benanntes Angebot ${guid.slice(0, 8)}… ist bei Immowelt nicht mehr vorhanden – offline.`);
-    }
-    if (got.length) {
-      const inv = inventories[0];
-      const merged = [...inv.properties, ...got];
-      // keep Immowelt's own order (newest first) when every entry carries its creation date
-      const at = (p) => {
-        const m = /^(\d{2})\.(\d{2})\.(\d{4}) (\d{2}):(\d{2}):(\d{2})$/.exec(String(p.attrs?.CreateDate || ""));
-        return m ? Date.UTC(+m[3], +m[2] - 1, +m[1], +m[4], +m[5], +m[6]) : null;
-      };
-      if (config.listSort === "createdatedesc" && merged.every((p) => at(p) != null)) {
-        const order = new Map(merged.map((p, i) => [p, i]));
-        merged.sort((a, b) => at(b) - at(a) || order.get(a) - order.get(b));
-      }
-      inventories[0] = { ...inv, properties: merged, totalCount: inv.totalCount + got.length, listTotal: inv.totalCount, byGuid: got.map((p) => p.onlineId) };
-      for (const p of got) byGuid.add(p.guid);
-      log(`Immowelt: ${got.length} Angebot(e) per GUID ergänzt, die in der Liste fehlen (${got.map((p) => p.onlineId).join(", ")}).`);
+      throw err;
     }
   }
+
   for (const inv of inventories) {
     for (const prop of inv.properties) {
       if (exposes.has(prop.guid)) continue;
       if (exposes.size && config.exposeDelayMs) await sleepImpl(config.exposeDelayMs);
       try {
         const { xml, expose } = await fetchExpose(apiKey, prop.guid, { call });
-        if (byGuid.has(prop.guid) && normalizeGuid(attr(child(expose, "address"), "AdrGuid")) !== normalizeGuid(config.profileGuid)) {
-          throw new ImmoweltError("immowelt_owner_mismatch", "Per GUID benanntes Angebot gehört laut Exposé nicht zum Eichmann-Profil.");
-        }
         exposes.set(prop.guid, expose);
         raw.exposes.push({ online_id: prop.onlineId, xml });
       } catch (err) {
@@ -172,7 +235,7 @@ export async function fetchSnapshot(apiKey, config, { fetchImpl = globalThis.fet
       }
     }
   }
-  const snapshot = buildSnapshot({ inventories, exposes, fetchedAt: now.toISOString(), config });
+  const snapshot = buildSnapshot({ inventories, exposes, fetchedAt: now.toISOString(), config: { ...config, profileGuid } });
   return { snapshot, raw };
 }
 
@@ -388,6 +451,24 @@ export async function runSync(opts = {}) {
     // --- what would change? ---
     const published = publishedApiListings(db);
     const change = classifyChange(published, snapshot.listings);
+    if (!plan && change.added.length) {
+      const knownGuids = new Set(
+        db.prepare("SELECT immowelt_guid FROM listings WHERE origin = 'immowelt' AND immowelt_guid IS NOT NULL").all()
+          .map((r) => normalizeGuid(r.immowelt_guid))
+          .filter(Boolean)
+      );
+      const approved = new Set(readListingApprovals(config.listingApprovalsFile));
+      const unknown = snapshot.listings.filter((L) => {
+        const g = normalizeGuid(L.immowelt_guid);
+        return g && !knownGuids.has(g) && !approved.has(g);
+      });
+      if (unknown.length) {
+        throw new ImmoweltError(
+          "immowelt_review_required",
+          `Unbekanntes neues Angebot braucht eine Freigabe (${unknown.map((L) => L.immowelt_online_id).join(", ")}).`
+        );
+      }
+    }
     const state = getState(db);
     const sameData = !plan && state.fingerprint === fingerprint && change.unchanged;
     // "live" = the site is on the release the database names AND that release was built from this very state

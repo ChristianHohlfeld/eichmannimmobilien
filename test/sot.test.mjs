@@ -86,3 +86,21 @@ test("Flyer-Pop-up entfernt: kein Container, keine Partials, keine Öffner", () 
   }
 });
 test("check-output: Ausgabe regelkonform", () => { execFileSync(process.execPath, ["scripts/check-output.mjs"], { stdio: "pipe" }); });
+test("Immowelt-Ausschluss- und Kontrolllisten enthalten die bekannten Kennungen", () => {
+  const home = JSON.parse(readFileSync("data/sot/immowelt-homepage-only.json", "utf8"));
+  const extra = JSON.parse(readFileSync("data/sot/immowelt-extra-guids.json", "utf8"));
+  assert.ok(Array.isArray(home.offers) && Array.isArray(extra.offers));
+  const homeById = Object.fromEntries(home.offers.map((o) => [o.online_id, o]));
+  assert.deepEqual(
+    ["2ql2c52", "2gwzk5x", "2el575c"].map((id) => [id, homeById[id]?.guid, homeById[id]?.estate_id]),
+    [
+      ["2ql2c52", "E40350BE25F949F081CCE3377E64699A", "90187795"],
+      ["2gwzk5x", "1761ED04531E4A84941D0829F8AE1B8A", "82757629"],
+      ["2el575c", "550232A49AC24156937F5CBB6A1846A5", "80024691"],
+    ]
+  );
+  const extraById = Object.fromEntries(extra.offers.map((o) => [o.online_id, String(o.guid).replace(/-/g, "").toUpperCase()]));
+  assert.equal(extraById["2sw6g58"], "C6B1D8204E82416D95AD22472A129955");
+  assert.equal(extraById["2pj3j5e"], "32A8908EC8E04944B44FF203CCDAA8A9");
+  assert.equal(extraById["2nyac5n"], "6FD6062E32F44F02AF80D854BD090279");
+});

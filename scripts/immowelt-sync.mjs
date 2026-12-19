@@ -10,7 +10,7 @@
  *
  *   node scripts/immowelt-sync.mjs status                 status + verdict (exit 1 when stale or failed)
  *   node scripts/immowelt-sync.mjs probe                  read-only API contract check, prints structure only
- *   node scripts/immowelt-sync.mjs diagnose [<guid> …]    read-only: list with/without IncludeIwObj, single offers by GUID
+ *   node scripts/immowelt-sync.mjs diagnose [<guid> …]    read-only: GetListWithSortV2 inventory, optional exposé/GUID check
  *   node scripts/immowelt-sync.mjs identity-plan          which old rows map to which offers (evidence table)
  *   node scripts/immowelt-sync.mjs identity-apply --plan-hash <hash>
  *   node scripts/immowelt-sync.mjs hold --reason "…"            pause: nothing is published automatically (sync and admin saves wait)
@@ -35,8 +35,8 @@ import { readStatus, evaluateStatus } from "./lib/immowelt/status.mjs";
 import { getState, restoreImmoweltRows, pendingLegacyRows, reslugToCanonical } from "./lib/immowelt/store.mjs";
 import { acquireLock, LockBusyError } from "./lib/immowelt/lock.mjs";
 import { copyProcessor } from "./lib/immowelt/media.mjs";
-import { fetchInventory, fetchExpose, soapCall, parseListResponse, ESTATE_SERVICE_URL } from "./lib/immowelt/soap.mjs";
-import { child as xmlChild, attributes as xmlAttributes, elements as xmlElements, textContent as xmlText } from "./lib/immowelt/xml.mjs";
+import { fetchInventory, fetchExpose, soapCall, parseByGuidsResponse, buildByGuidsEnvelope, ESTATE_SERVICE_URL, ACTION_BY_GUIDS } from "./lib/immowelt/soap.mjs";
+import { child as xmlChild, attributes as xmlAttributes } from "./lib/immowelt/xml.mjs";
 
 function parseArgs(argv) {
   const [cmd = "run", ...rest] = argv;
@@ -140,26 +140,31 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   if (cmd === "diagnose") {
-    // Read-only: compares what the API list delivers with and without "IncludeIwObj" and asks
-    // the API for single offers by their public GUID (e.g. offers that are visible on
-    // immowelt.de but missing in the list). Prints public ids and titles only.
+    // Read-only: GetListWithSortV2 inventory plus optional exposé checks. GetListByEstateGuids is
+    // diagnostic only and never merged into production. Prints public ids only. Shut-down
+    // GetListCustomerProjects methods are not called.
     const apiKey = (process.env.IMMOWELT_API_KEY || "").trim() || readImmoweltCredentials()?.api_key || "";
     if (!apiKey) {
       console.error("Kein API-Schlüssel (weder Secrets-Datei noch IMMOWELT_API_KEY).");
       return 1;
     }
     const redact = (m) => String(m || "").split(apiKey).join("***");
-    const out = { lists: {}, guids: [] };
-    for (const includeIwObj of [true, false]) {
-      const name = `IncludeIwObj=${includeIwObj}`;
-      try {
-        const inv = await fetchInventory(apiKey, { geoId: config.geoIds?.[0] ?? 108, pageSize: config.pageSize, sort: config.listSort, includeIwObj });
-        out.lists[name] = { total: inv.totalCount, offers: inv.properties.map((p) => `${p.onlineId} ${p.guid} ${JSON.stringify(p.attrs)}`) };
-      } catch (err) {
-        out.lists[name] = { error: `[${err.code || err.name}] ${redact(err.message)}` };
-      }
+    const out = { method: "GetListWithSortV2", list: null, guids: [], by_guids: null };
+    try {
+      const inv = await fetchInventory(apiKey, { geoId: config.geoIds?.[0] ?? 108, pageSize: config.pageSize, sort: config.listSort, soap: config.soap });
+      out.list = {
+        total: inv.totalCount,
+        offers: inv.properties.map((p) => ({
+          online_id: p.onlineId, guid: p.guid, estate_id: p.estateId,
+          create_date: p.attrs?.CreateDate || null,
+          geo: p.attrs?.GeoDescription || null,
+        })),
+      };
+    } catch (err) {
+      out.list = { error: `[${err.code || err.name}] ${redact(err.message)}` };
     }
-    for (const guid of rest.filter((a) => /^[0-9a-f-]{36}$/i.test(a))) {
+    const wanted = rest.filter((a) => /^[0-9a-f-]{36}$/i.test(a));
+    for (const guid of wanted) {
       try {
         const { expose } = await fetchExpose(apiKey, guid.toLowerCase());
         const estate = xmlChild(expose, "estate");
@@ -174,122 +179,17 @@ export async function main(argv = process.argv.slice(2)) {
         out.guids.push({ guid, ok: false, error: `[${err.code || err.name}] ${redact(err.message)}` });
       }
     }
-    // Other read-only list methods of the same service (shapes from EstateService.asmx?WSDL), to find
-    // out which one delivers offers that are public on immowelt.de but missing in the list above.
-    const esc = (v) => String(v).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-    const envelope = (body) => `<?xml version="1.0" encoding="utf-8"?>
-<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:tns="http://immowelt.de/services"><soap:Header><tns:ListAuthenticationHeader><tns:ApiKey>${esc(apiKey)}</tns:ApiKey></tns:ListAuthenticationHeader></soap:Header><soap:Body>${body}</soap:Body></soap:Envelope>`;
-    const params = (pairs) => (pairs.length ? `<tns:parameter>${pairs.map(([k, v]) => `<tns:EstateParameter><tns:Key>${k}</tns:Key><tns:Value>${esc(v)}</tns:Value></tns:EstateParameter>`).join("")}</tns:parameter>` : "");
-    const customer = (pairs, { v2 = false } = {}) => `<tns:GetListCustomerProjects${v2 ? "V2" : ""}><tns:GeoID>108</tns:GeoID>${params(pairs)}<tns:ls>createdatedesc</tns:ls><tns:IncludeIwObj>true</tns:IncludeIwObj><tns:CurrentPage>1</tns:CurrentPage><tns:PageSize>100</tns:PageSize>${v2 ? "<tns:UseBigImage>true</tns:UseBigImage>" : ""}</tns:GetListCustomerProjects${v2 ? "V2" : ""}>`;
-    const plain = (geo, pairs = []) => `<tns:GetList><tns:GeoID>${geo}</tns:GeoID>${params(pairs)}<tns:CurrentPage>1</tns:CurrentPage><tns:PageSize>100</tns:PageSize></tns:GetList>`;
-    const allTypes = "1,2,3,4,5,6,7,8,10,11,12,13,15,16,17,19";
-    const wanted = rest.filter((a) => /^[0-9a-f-]{36}$/i.test(a)).map((g) => g.replace(/-/g, "").toUpperCase());
-    const variants = [
-      ["CustomerProjects EType=alle", "GetListCustomerProjects", customer([["EType", allTypes]])],
-      ["CustomerProjects EType=2 (Häuser)", "GetListCustomerProjects", customer([["EType", "2"]])],
-      ["CustomerProjects ECat=25 (Penthouse)", "GetListCustomerProjects", customer([["ECat", "25"]])],
-      ["CustomerProjects ESR=1,2", "GetListCustomerProjects", customer([["ESR", "1,2"]])],
-      ["CustomerProjectsV2 UseBigImage", "GetListCustomerProjectsV2", customer([], { v2: true })],
-      ["GetList GeoID=108", "GetList", plain("108")],
-      ["GetList GeoID=108 EType=alle", "GetList", plain("108", [["EType", allTypes]])],
-      ["GetList Konstanz EType=alle", "GetList", plain("10808335043", [["EType", allTypes]])],
-      ["GetListByEstateGuids", "GetListByEstateGuids", `<tns:GetListByEstateGuids><tns:EstateGuids>${wanted.join(",")}</tns:EstateGuids></tns:GetListByEstateGuids>`],
-    ];
-    out.variants = {};
-    for (const [name, op, body] of variants) {
+    if (wanted.length) {
       try {
-        const xml = await soapCall(ESTATE_SERVICE_URL, `http://immowelt.de/services/${op}`, envelope(body), { ...config.soap, retries: 1 });
-        const parsed = parseListResponse(xml);
-        const ids = parsed.properties.map((p) => p.onlineId);
-        out.variants[name] = {
-          status: parsed.status, total: parsed.totalCount, on_page: ids.length,
-          ...(ids.length <= 30 ? { offers: ids, geo: parsed.properties.map((p) => `${p.onlineId}: GeoID="${p.attrs.GeoID ?? "—"}" ${p.attrs.GeoDescription ?? ""}`) } : {}),
-          wanted_found: parsed.properties.filter((p) => wanted.includes(p.guid.replace(/-/g, "").toUpperCase())).map((p) => p.onlineId),
-        };
+        const xml = await soapCall(ESTATE_SERVICE_URL, ACTION_BY_GUIDS, buildByGuidsEnvelope(apiKey, wanted), { ...config.soap, retries: 0 });
+        const parsed = parseByGuidsResponse(xml);
+        out.by_guids = { status: parsed.status, total: parsed.totalCount, offers: parsed.properties.map((p) => p.onlineId) };
       } catch (err) {
-        out.variants[name] = { error: `[${err.code || err.name}] ${redact(err.message)}` };
+        out.by_guids = { error: `[${err.code || err.name}] ${redact(err.message)}`, note: "optional diagnostic; production sync does not depend on this call" };
       }
-    }
-    out.counts = {};
-    for (const customerProject of [false, true]) {
-      try {
-        const xml = await soapCall(ESTATE_SERVICE_URL, "http://immowelt.de/services/GetCountEstateType", envelope(`<tns:GetCountEstateType><tns:StartGeoID>108</tns:StartGeoID><tns:CustomerProject>${customerProject}</tns:CustomerProject></tns:GetCountEstateType>`), { ...config.soap, retries: 1 });
-        out.counts[`CustomerProject=${customerProject}`] = redact(xml.replace(/^[\s\S]*?<soap:Body>/i, "").replace(/<\/soap:Body>[\s\S]*$/i, "").replace(/\s+/g, " ").slice(0, 1500));
-      } catch (err) {
-        out.counts[`CustomerProject=${customerProject}`] = { error: `[${err.code || err.name}] ${redact(err.message)}` };
-      }
-    }
-    // What distinguishes offers the list leaves out from offers it delivers? Compare everything the
-    // API says about them (list entry and exposé), group by group, and print only the differences.
-    try {
-      const norm = (g) => String(g).replace(/-/g, "").toUpperCase();
-      const full = await fetchInventory(apiKey, { geoId: 108, pageSize: config.pageSize, sort: config.listSort });
-      const own = await fetchInventory(apiKey, { geoId: 108, pageSize: config.pageSize, sort: config.listSort, includeIwObj: false });
-      const ownSet = new Set(own.properties.map((p) => norm(p.guid)));
-      const byGuidXml = await soapCall(ESTATE_SERVICE_URL, "http://immowelt.de/services/GetListByEstateGuids", envelope(`<tns:GetListByEstateGuids><tns:EstateGuids>${wanted.join(",")}</tns:EstateGuids></tns:GetListByEstateGuids>`), { ...config.soap, retries: 1 });
-      const missingProps = parseListResponse(byGuidXml).properties.filter((p) => !full.properties.some((q) => norm(q.guid) === norm(p.guid)));
-      const groups = {
-        fehlt_in_liste: missingProps,
-        in_liste_und_portal: full.properties.filter((p) => !ownSet.has(norm(p.guid))),
-        nur_homepage: full.properties.filter((p) => ownSet.has(norm(p.guid))),
-      };
-      const short = (v) => String(v ?? "").replace(/\s+/g, " ").trim();
-      const flatList = (p) => {
-        const m = {};
-        for (const [k, v] of Object.entries(p.attrs || {})) m[`liste@${k}`] = short(v);
-        for (const [k, f] of Object.entries(p.fields || {})) {
-          for (const e of [].concat(f)) {
-            if (short(e.text).length <= 60) m[`liste/${k}`] = short(e.text);
-            for (const [ak, av] of Object.entries(e.attrs || {})) m[`liste/${k}@${ak}`] = short(av);
-          }
-        }
-        return m;
-      };
-      const SKIP = new Set(["address", "images", "attachments"]);
-      const flatExpose = (node, prefix, m) => {
-        for (const [k, v] of Object.entries(xmlAttributes(node))) if (short(v).length <= 60) m[`${prefix}@${k}`] = short(v);
-        for (const c of xmlElements(node)) {
-          if (SKIP.has(c.lname)) { m[`${prefix}/${c.lname}`] = "(vorhanden)"; continue; }
-          const id = xmlAttributes(c).id;
-          const name = `${prefix}/${c.lname}${c.lname === "item" && id ? `#${id}` : ""}`;
-          const kids = xmlElements(c);
-          if (!kids.length) { const t = short(xmlText(c)); m[name] = t.length <= 60 ? t : "(Text)"; }
-          else if (c.lname === "item") { const d = short(xmlText(xmlChild(c, "description"))); m[name] = d.length <= 40 ? d : "(Text)"; }
-          else m[name] = "(vorhanden)";
-          if (c.lname !== "item") flatExpose(c, name, m);
-          else for (const [k, v] of Object.entries(xmlAttributes(c))) if (k !== "id" && short(v).length <= 60) m[`${name}@${k}`] = short(v);
-        }
-        return m;
-      };
-      const maps = {};
-      for (const [g, props] of Object.entries(groups)) {
-        maps[g] = [];
-        for (const p of props) {
-          const m = flatList(p);
-          try { flatExpose((await fetchExpose(apiKey, p.guid)).expose, "expose", m); } catch (err) { m["expose"] = `Fehler ${err.code || err.name}`; }
-          maps[g].push({ id: p.onlineId, m });
-        }
-      }
-      const NOISE = /guid|onlineid|@id$|liste@id|url|source|laengen|breiten|latitude|longitude|#(description|info\d|locationstreet|onlineid|arealiving|rooms|price|referencenumber)|preview|headline/i;
-      const keys = new Set(Object.values(maps).flatMap((arr) => arr.flatMap((x) => Object.keys(x.m))));
-      const diff = {};
-      for (const k of [...keys].sort()) {
-        const per = Object.fromEntries(Object.entries(maps).map(([g, arr]) => [g, arr.map((x) => (k in x.m ? x.m[k] : "—"))]));
-        const A = new Set(per.fehlt_in_liste), B = new Set(per.in_liste_und_portal);
-        const disjoint = ![...A].some((v) => B.has(v));
-        if (!disjoint || !A.size || !B.size) continue;
-        if (NOISE.test(k)) continue;
-        diff[k] = Object.fromEntries(Object.entries(per).map(([g, vals]) => [g, [...new Set(vals)].slice(0, 6)]));
-      }
-      out.unterschied = {
-        angebote: Object.fromEntries(Object.entries(maps).map(([g, arr]) => [g, arr.map((x) => `${x.id} angelegt ${x.m["liste@CreateDate"] || "?"} Intranet="${x.m["liste@Intranet"] ?? "?"}"`)])),
-        merkmale_die_fehlende_von_gelisteten_trennen: diff,
-      };
-    } catch (err) {
-      out.unterschied = { error: `[${err.code || err.name}] ${redact(err.message)}` };
     }
     console.log(JSON.stringify(out, null, 2));
-    return 0;
+    return out.list?.error ? 1 : 0;
   }
 
   if (cmd === "probe") {
@@ -308,6 +208,7 @@ export async function main(argv = process.argv.slice(2)) {
         reported_total_counts: snapshot.reported_total_counts,
         fetched_by_guid: snapshot.fetched_by_guid,
         homepage_only_hidden: snapshot.homepage_only_hidden,
+        homepage_only_excluded: snapshot.homepage_only_excluded,
         count: snapshot.listings.length,
         core_fingerprint: snapshotFingerprint(snapshot.listings).slice(0, 16),
         errors: verdict.errors,
@@ -324,7 +225,8 @@ export async function main(argv = process.argv.slice(2)) {
       }, null, 2));
       return verdict.ok ? 0 : 1;
     } catch (err) {
-      console.error(`Probe fehlgeschlagen [${err.code || err.name}] ${err.message}`);
+      const safe = String(err.message || "").split(apiKey).join("***");
+      console.error(`Probe fehlgeschlagen [${err.code || err.name}] ${safe}`);
       return 1;
     }
   }
