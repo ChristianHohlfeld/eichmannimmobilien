@@ -45,9 +45,9 @@ export async function makeEnv({ appDir = REPO } = {}) {
     EICHMANN_WEBROOT: path.join(base, "www", "site"),
     EICHMANN_SMOKE_URL: "",
     EICHMANN_IDENTITY_MAP_FILE: path.join(base, "no-identity-map.json"), // tests state their own evidence
-    EICHMANN_EXTRA_GUIDS_FILE: path.join(base, "extra-guids.json"), // absent unless a test writes it
+    EICHMANN_EXTRA_GUIDS_FILE: path.join(base, "extra-guids.json"),
     EICHMANN_LISTING_APPROVALS_FILE: path.join(base, "listing-approvals.json"),
-    EICHMANN_HOMEPAGE_ONLY_FILE: path.join(REPO, "data", "sot", "immowelt-homepage-only.json"),
+    EICHMANN_HOMEPAGE_ONLY_FILE: path.join(base, "homepage-only.json"),
     IMMOWELT_EXPOSE_DELAY_MS: "0",
     IMMOWELT_SECRETS_FILE: path.join(base, "state", "secrets", "immowelt-api.json"),
     IMMOWELT_API_KEY: "",
@@ -55,6 +55,8 @@ export async function makeEnv({ appDir = REPO } = {}) {
   const config = loadConfig(env);
   fs.mkdirSync(path.dirname(config.webroot), { recursive: true });
   fs.mkdirSync(config.stateDir, { recursive: true });
+  fs.writeFileSync(env.EICHMANN_EXTRA_GUIDS_FILE, JSON.stringify({ offers: [] }));
+  fs.copyFileSync(path.join(REPO, "data", "sot", "immowelt-homepage-only.json"), env.EICHMANN_HOMEPAGE_ONLY_FILE);
   const state = { offers: [], apiKey: TEST_KEY };
   const logs = [];
   const processor = (await hasSharp()) ? null : copyProcessor();

@@ -122,6 +122,34 @@ test("Exposé: Adressmodus street übernimmt die Straße, falscher Eigentümer u
   assert.throws(() => normalizeListing(list.properties[0], parse(inner.replace('guid="E40350BE25F949F081CCE3377E64699A"', 'guid="00000000000000000000000000000001"')), { position: 0 }), (e) => e.code === "immowelt_identity_mismatch");
   assert.throws(() => normalizeListing(list.properties[0], parse(inner.replace('salestype="2"', 'salestype="1"')), { position: 0 }), (e) => e.code === "immowelt_unknown_sales_type");
   assert.throws(() => parseExposeResponse(exposeEnvelope(null, { status: "Invalid" })), (e) => e.code === "immowelt_expose_status" && e.statusName === "Invalid");
+  const bareInvalid = `<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><Status>Invalid</Status></soap:Body></soap:Envelope>`;
+  assert.throws(() => parseExposeResponse(bareInvalid), (e) => e.code === "immowelt_expose_wrapper");
+  const wrongWrap = exposeEnvelope(null, { status: "Invalid" }).replaceAll("GetEstateExposeByEstateGuid", "GetEstateExposeByOnlineId");
+  assert.throws(() => parseExposeResponse(wrongWrap), (e) => e.code === "immowelt_expose_wrapper");
+});
+
+test("Transport: Retry-Regeln für Deprecation, Auth, 429 und generische SOAP-500-Faults", async () => {
+  const fault = (text, status = 500) => new Response(`<soap:Envelope xmlns:soap='http://schemas.xmlsoap.org/soap/envelope/'><soap:Body><soap:Fault><faultstring>${text}</faultstring></soap:Fault></soap:Body></soap:Envelope>`, { status });
+  let deprecated = 0;
+  await assert.rejects(soapCall("u", "a", buildListEnvelope("SECRET-KEY-123"), { fetchImpl: async () => (deprecated++, fault("GetListCustomerProjects is deprecated and no longer served.")), ...noSleep }), (e) => e.code === "immowelt_method_deprecated");
+  assert.equal(deprecated, 1);
+  let denied401 = 0;
+  await assert.rejects(soapCall("u", "a", buildListEnvelope("SECRET-KEY-123"), { fetchImpl: async () => (denied401++, new Response("no", { status: 401 })), ...noSleep }), (e) => e.code === "immowelt_access_denied");
+  assert.equal(denied401, 1);
+  let denied403 = 0;
+  await assert.rejects(soapCall("u", "a", buildListEnvelope("SECRET-KEY-123"), { fetchImpl: async () => (denied403++, new Response("no", { status: 403 })), ...noSleep }), (e) => e.code === "immowelt_access_denied");
+  assert.equal(denied403, 1);
+  let throttled = 0;
+  const retry429 = async () => (++throttled < 3 ? new Response("slow", { status: 429 }) : respondXml(listEnvelope({ offers: [] })));
+  assert.equal(parseListResponse(await soapCall("u", "a", buildListEnvelope("SECRET-KEY-123"), { fetchImpl: retry429, ...noSleep })).totalCount, 0);
+  assert.equal(throttled, 3);
+  let soap500 = 0;
+  const retrySoap = async () => (++soap500 < 3 ? fault("temporary upstream error SECRET-KEY-123") : respondXml(listEnvelope({ offers: [] })));
+  assert.equal(parseListResponse(await soapCall("u", "a", buildListEnvelope("SECRET-KEY-123"), { fetchImpl: retrySoap, ...noSleep })).totalCount, 0);
+  assert.equal(soap500, 3);
+  let always500 = 0;
+  await assert.rejects(soapCall("u", "a", buildListEnvelope("SECRET-KEY-123"), { fetchImpl: async () => (always500++, fault("temporary upstream error")), retries: 2, sleepImpl: async () => {} }), (e) => e.code === "immowelt_soap_fault" && e.attempts === 3 && !e.message.includes("SECRET-KEY-123"));
+  assert.equal(always500, 3);
 });
 
 /* ---------- Vollständigkeit der Liste ---------- */
@@ -178,7 +206,7 @@ test("Transport: Timeout/5xx werden wiederholt, Zugriff verweigert nicht; Schlü
   await assert.rejects(soapCall("u", "a", buildListEnvelope("SECRET-KEY-123"), { fetchImpl: gone, ...noSleep }), (e) => e.code === "immowelt_method_deprecated" && /deprecated and no longer served/.test(e.message) && !e.message.includes("SECRET-KEY-123"));
   assert.equal(deprecated, 1, "Deprecation-Fault wird nicht wiederholt");
   const leak = async () => new Response("<soap:Envelope xmlns:soap='x'><soap:Body><soap:Fault><faultstring>internal boom SECRET-KEY-123 and raw stack</faultstring></soap:Fault></soap:Body></soap:Envelope>", { status: 500 });
-  await assert.rejects(soapCall("u", "a", buildListEnvelope("SECRET-KEY-123"), { fetchImpl: leak, ...noSleep }), (e) => e.code === "immowelt_soap_fault" && !e.message.includes("SECRET-KEY-123") && !/internal boom|raw stack/.test(e.message));
+  await assert.rejects(soapCall("u", "a", buildListEnvelope("SECRET-KEY-123"), { fetchImpl: leak, retries: 0, sleepImpl: async () => {} }), (e) => e.code === "immowelt_soap_fault" && !e.message.includes("SECRET-KEY-123") && !/internal boom|raw stack/.test(e.message));
   const hang = (_u, init) => new Promise((_, rej) => init.signal.addEventListener("abort", () => rej(Object.assign(new Error("aborted"), { name: "AbortError" }))));
   await assert.rejects(soapCall("u", "a", "x", { fetchImpl: hang, timeoutMs: 20, retries: 1, sleepImpl: async () => {} }), (e) => e.code === "immowelt_timeout" && e.attempts === 2);
   const cut = async () => respondXml(listEnvelope({ offers: realInventory() }).slice(0, 900));

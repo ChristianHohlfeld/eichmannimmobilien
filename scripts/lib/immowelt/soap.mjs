@@ -115,6 +115,13 @@ export function buildExposeEnvelope(apiKey, estateGuid) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const RETRYABLE = new Set(["immowelt_timeout", "immowelt_network", "immowelt_http_5xx", "immowelt_throttled", "immowelt_truncated"]);
 
+function isRetryable(err) {
+  if (!(err instanceof ImmoweltError)) return false;
+  if (RETRYABLE.has(err.code)) return true;
+  // Generic SOAP faults on HTTP 5xx are treated as transient server errors.
+  return err.code === "immowelt_soap_fault" && Number(err.status) >= 500 && Number(err.status) <= 599;
+}
+
 /**
  * Parse CreateDate as delivered by Immowelt: "DD.MM.YYYY HH:mm:ss".
  * Returns epoch millis, or null when the value is missing or not exactly that format.
@@ -187,7 +194,7 @@ export async function soapCall(url, action, envelope, opts = {}) {
       return await soapOnce(url, action, envelope, { fetchImpl, timeoutMs, maxBytes });
     } catch (err) {
       lastErr = err;
-      if (!(err instanceof ImmoweltError) || !RETRYABLE.has(err.code)) throw err;
+      if (!isRetryable(err)) throw err;
     }
   }
   lastErr.attempts = retries + 1;
@@ -363,7 +370,11 @@ export function parseByGuidsResponse(xml) {
 /** Parse GetEstateExposeByEstateGuid → the <expose> element (XmlExpose is XML inside a string). */
 export function parseExposeResponse(xml) {
   const body = parseSoap(xml);
-  const result = firstDescendant(body, "GetEstateExposeByEstateGuidResult") || firstDescendant(body, "GetEstateExposeByEstateGuidResponse") || body;
+  const response = firstDescendant(body, "GetEstateExposeByEstateGuidResponse");
+  const result = response ? firstDescendant(response, "GetEstateExposeByEstateGuidResult") : null;
+  if (!response || !result) {
+    throw new ImmoweltError("immowelt_expose_wrapper", "Exposé-Antwort ohne GetEstateExposeByEstateGuidResponse/GetEstateExposeByEstateGuidResult.");
+  }
   const status = textContent(firstDescendant(result, "Status")).trim();
   if (status !== "OK") {
     throw new ImmoweltError("immowelt_expose_status", `Immowelt-Exposé nicht lieferbar (Status ${status || "fehlt"}).`, { statusName: status || null });

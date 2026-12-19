@@ -601,7 +601,9 @@ test("Bestand: nur für die eigene Homepage freigegebene Angebote sind ausgeblen
   // bricht den Lauf ab. IMMOWELT_INCLUDE_HOMEPAGE_ONLY=true ist ein Konfigurationsfehler.
   const { loadConfig } = await import("../scripts/lib/immowelt/config.mjs");
   const { validateSnapshot } = await import("../scripts/lib/immowelt/validate.mjs");
-  const base = { EICHMANN_STATE_DIR: path.join(os.tmpdir(), "eichmann-none"), EICHMANN_SETTINGS_FILE: "/nonexistent", EICHMANN_EXTRA_GUIDS_FILE: "/nonexistent", IMMOWELT_EXPOSE_DELAY_MS: "0" };
+  const extraFile = path.join(os.tmpdir(), `eichmann-extra-empty-${process.pid}.json`);
+  fs.writeFileSync(extraFile, JSON.stringify({ offers: [] }));
+  const base = { EICHMANN_STATE_DIR: path.join(os.tmpdir(), "eichmann-none"), EICHMANN_SETTINGS_FILE: "/nonexistent", EICHMANN_EXTRA_GUIDS_FILE: extraFile, IMMOWELT_EXPOSE_DELAY_MS: "0" };
   const opts = (state) => ({ fetchImpl: B.fakeImmowelt(state), sleepImpl: async () => {} });
 
   const state = { offers: B.liveInventory() };
@@ -633,7 +635,9 @@ test("Bestand: nur für die eigene Homepage freigegebene Angebote sind ausgeblen
 test("Live-Inventar: elf öffentliche Angebote, globale CreateDate-Sortierung, ungültiges Datum scheitert", { skip }, async () => {
   const { loadConfig } = await import("../scripts/lib/immowelt/config.mjs");
   const offers = B.liveInventory().map((o, i) => ({ ...o, createDate: `${String(10 + i).padStart(2, "0")}.01.2026 10:00:00` }));
-  const cfgLive = loadConfig({ EICHMANN_STATE_DIR: path.join(os.tmpdir(), "eichmann-none"), EICHMANN_SETTINGS_FILE: "/nonexistent", EICHMANN_EXTRA_GUIDS_FILE: "/nonexistent", IMMOWELT_EXPOSE_DELAY_MS: "0" });
+  const extraFile = path.join(os.tmpdir(), `eichmann-extra-live-${process.pid}.json`);
+  fs.writeFileSync(extraFile, JSON.stringify({ offers: [] }));
+  const cfgLive = loadConfig({ EICHMANN_STATE_DIR: path.join(os.tmpdir(), "eichmann-none"), EICHMANN_SETTINGS_FILE: "/nonexistent", EICHMANN_EXTRA_GUIDS_FILE: extraFile, IMMOWELT_EXPOSE_DELAY_MS: "0" });
   const { snapshot } = await Pipeline.fetchSnapshot("k", cfgLive, { fetchImpl: B.fakeImmowelt({ offers: [...offers].reverse() }), sleepImpl: async () => {} });
   assert.equal(snapshot.listings.length, 11);
   assert.deepEqual(snapshot.listings.map((L) => L.immowelt_online_id), offers.map((o) => o.onlineId).reverse());
@@ -664,7 +668,10 @@ test("Einzelabruf per GUID: benannte Angebote kommen vollständig aus der API, s
   const opts = (state) => ({ fetchImpl: B.fakeImmowelt(state), sleepImpl: async () => {} });
   const guids = UNLISTED().map((o) => o.guid);
 
-  // ohne Datei: kein zusätzlicher Aufruf
+  // fehlende Kontrollliste → fail-closed
+  await assert.rejects(Pipeline.fetchSnapshot("k", cfg(), opts({ offers: B.liveInventory() })), (err) => err.code === "immowelt_config");
+  // leere, gültige Kontrollliste: kein zusätzlicher Aufruf
+  fs.writeFileSync(file, JSON.stringify({ offers: [] }));
   const plain = { offers: B.liveInventory() };
   assert.equal((await Pipeline.fetchSnapshot("k", cfg(), opts(plain))).snapshot.listings.length, 11);
   assert.equal(plain.calls.byGuids || 0, 0);
@@ -784,4 +791,70 @@ test("Review-Gate: unbekanntes neues Angebot wird nicht still veröffentlicht", 
   const ok = await e.run();
   assert.equal(ok.outcome, "published", JSON.stringify(ok.error));
   assert.equal(e.status().published.count, 12);
+});
+
+test("Ausschluss- und Kontrolllisten: fehlend oder ungültig → immowelt_config, Release bleibt", { skip }, async (t) => {
+  const e = await H.makeEnv();
+  t.after(() => e.cleanup());
+  e.seedLegacy();
+  await e.bootstrapLayout();
+  e.state.offers = B.liveInventory();
+  const first = await e.run();
+  assert.equal((await e.run({ identityPlan: first.plan })).outcome, "published");
+  const release = e.current();
+  const homepage = e.env.EICHMANN_HOMEPAGE_ONLY_FILE;
+  const extra = e.env.EICHMANN_EXTRA_GUIDS_FILE;
+  const homepageBackup = fs.readFileSync(homepage, "utf8");
+  const extraBackup = fs.readFileSync(extra, "utf8");
+
+  const expectConfigFail = async (mutate) => {
+    e.advance(30);
+    mutate();
+    const r = await e.run();
+    fs.writeFileSync(homepage, homepageBackup);
+    fs.writeFileSync(extra, extraBackup);
+    assert.deepEqual([r.outcome, r.error.code], ["failed", "immowelt_config"], JSON.stringify(r.error));
+    assert.equal(e.current(), release, "letzter Release bleibt unverändert");
+  };
+
+  await expectConfigFail(() => fs.rmSync(homepage));
+  await expectConfigFail(() => fs.rmSync(extra));
+  await expectConfigFail(() => fs.writeFileSync(homepage, "{}"));
+  await expectConfigFail(() => fs.writeFileSync(extra, "{}"));
+  await expectConfigFail(() => fs.writeFileSync(homepage, "null"));
+  await expectConfigFail(() => fs.writeFileSync(extra, "null"));
+  await expectConfigFail(() => fs.writeFileSync(homepage, JSON.stringify({ offers: [{ online_id: "2ql2c52", estate_id: "90187795", guid: "kaputt" }] })));
+  await expectConfigFail(() => fs.writeFileSync(extra, JSON.stringify({ offers: [{ guid: "nicht-gueltig" }] })));
+
+  e.advance(30);
+  e.state.offers = [...B.liveInventory(), B.offer("2ql2c52", { estateId: "90187795", guid: "E40350BE25F949F081CCE3377E64699A", salesType: 2, title: "Miete", price: 1200, area: 26, rooms: 1 })];
+  const reappeared = await e.run();
+  assert.deepEqual([reappeared.outcome, reappeared.error.code], ["failed", "immowelt_homepage_only_reappeared"]);
+  assert.equal(e.current(), release);
+  assert.ok(!e.read("index.html").includes("2ql2c52"));
+});
+
+test("Kontroll-GUID fehlt und Exposé-Invalid ohne gültigen Wrapper → Abbruch, Release bleibt", { skip }, async (t) => {
+  const e = await H.makeEnv();
+  t.after(() => e.cleanup());
+  e.seedLegacy();
+  await e.bootstrapLayout();
+  e.state.offers = B.liveInventory();
+  const first = await e.run();
+  assert.equal((await e.run({ identityPlan: first.plan })).outcome, "published");
+  const release = e.current();
+  fs.writeFileSync(e.env.EICHMANN_EXTRA_GUIDS_FILE, JSON.stringify({ offers: B.previouslyUnlisted().map((o) => ({ guid: o.guid, online_id: o.onlineId })) }));
+  e.advance(30);
+  const missing = B.liveInventory().find((o) => o.onlineId === "2nyac5n");
+  e.state.offers = B.liveInventory().filter((o) => o.onlineId !== "2nyac5n");
+  e.state.hooks = {
+    expose: (guid) => (guid === missing.guid
+      ? new Response(`<?xml version="1.0"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><Status>Invalid</Status></soap:Body></soap:Envelope>`, { status: 200, headers: { "content-type": "text/xml" } })
+      : null),
+  };
+  const r = await e.run();
+  assert.equal(r.outcome, "failed");
+  assert.ok(["immowelt_expose_wrapper", "immowelt_invalid_xml"].includes(r.error.code), r.error.code);
+  assert.equal(e.current(), release);
+  assert.ok(e.exists(`objekt/${slugOf(e, "2nyac5n")}.html`) || e.read("sitemap.xml").includes("2nyac5n"));
 });

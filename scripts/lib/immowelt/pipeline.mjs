@@ -24,7 +24,7 @@ import { acquireLock, LockBusyError } from "./lock.mjs";
 import { fetchInventory, fetchExpose, soapCall, parseCreateDate, ImmoweltError } from "./soap.mjs";
 import { buildSnapshot, snapshotFingerprint, stableJson } from "./normalize.mjs";
 import { validateSnapshot, classifyChange, needsConfirmation, confirmationState } from "./validate.mjs";
-import { planLegacyMigration, normalizeGuid } from "./identity.mjs";
+import { planLegacyMigration, normalizeGuid, normalizeOnlineId, normalizeEstateId } from "./identity.mjs";
 import { ensureMedia, gcMedia } from "./media.mjs";
 import { applySnapshot, archiveSnapshot, backupDatabase, getState, pendingLegacyRows, publishedApiListings, pruneFiles, recordRun, setJsonMeta, touchCheckedDate } from "./store.mjs";
 import { readStatus, writeStatus, writeJsonAtomic, notifySinks, STATUS_SCHEMA } from "./status.mjs";
@@ -54,7 +54,61 @@ function loadManualEvidence(config) {
   }
 }
 
-function readJsonFile(file, label) {
+function readRequiredListFile(file, label) {
+  let text;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch {
+    throw new ImmoweltError("immowelt_config", `${label} fehlt oder ist nicht lesbar (${path.basename(file)}).`);
+  }
+  let doc;
+  try {
+    doc = JSON.parse(text);
+  } catch {
+    throw new ImmoweltError("immowelt_config", `${label} ist kein gültiges JSON (${path.basename(file)}).`);
+  }
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+    throw new ImmoweltError("immowelt_config", `${label} hat keine gültige Objektstruktur (${path.basename(file)}).`);
+  }
+  if (!Array.isArray(doc.offers)) {
+    throw new ImmoweltError("immowelt_config", `${label}: offers muss eine Liste sein (${path.basename(file)}).`);
+  }
+  return doc;
+}
+
+/** GUIDs named in data/sot/immowelt-extra-guids.json (control/watchlist). Missing or invalid file fails closed. */
+export function readExtraGuids(file) {
+  const doc = readRequiredListFile(file, "Kontrollliste");
+  const out = [];
+  for (const o of doc.offers) {
+    const g = normalizeGuid(o?.guid);
+    if (!g) throw new ImmoweltError("immowelt_config", `Kontrollliste (${path.basename(file)}): ungültige GUID.`);
+    const onlineRaw = o?.online_id ?? o?.onlineId;
+    if (onlineRaw != null && String(onlineRaw).trim() !== "" && !normalizeOnlineId(String(onlineRaw))) {
+      throw new ImmoweltError("immowelt_config", `Kontrollliste (${path.basename(file)}): ungültige Online-ID.`);
+    }
+    if (!out.includes(g)) out.push(g);
+  }
+  return out;
+}
+
+/** Known homepage-only offers that must never be published. Missing or invalid file fails closed. */
+export function readHomepageOnly(file) {
+  const doc = readRequiredListFile(file, "Homepage-Ausschlussliste");
+  const out = [];
+  for (const o of doc.offers) {
+    const guid = normalizeGuid(o?.guid);
+    const onlineId = normalizeOnlineId(o?.online_id || o?.onlineId);
+    const estateId = normalizeEstateId(o?.estate_id || o?.estateId);
+    if (!guid || !onlineId || !estateId) {
+      throw new ImmoweltError("immowelt_config", `Homepage-Ausschlussliste (${path.basename(file)}): unvollständiger oder ungültiger Eintrag.`);
+    }
+    out.push({ guid, onlineId, estateId });
+  }
+  return out;
+}
+
+function readOptionalJsonFile(file, label) {
   try {
     return JSON.parse(fs.readFileSync(file, "utf8"));
   } catch (err) {
@@ -63,39 +117,9 @@ function readJsonFile(file, label) {
   }
 }
 
-/** GUIDs named in data/sot/immowelt-extra-guids.json (control/watchlist). Missing file = none. */
-export function readExtraGuids(file) {
-  const doc = readJsonFile(file, "Kontrollliste");
-  if (!doc) return [];
-  const out = [];
-  for (const o of doc.offers || []) {
-    const g = normalizeGuid(o?.guid);
-    if (!g) throw new ImmoweltError("immowelt_config", `Kontrollliste (${path.basename(file)}): ungültige GUID.`);
-    if (!out.includes(g)) out.push(g);
-  }
-  return out;
-}
-
-/** Known homepage-only offers that must never be published. Missing file = none. */
-export function readHomepageOnly(file) {
-  const doc = readJsonFile(file, "Homepage-Ausschlussliste");
-  if (!doc) return [];
-  const out = [];
-  for (const o of doc.offers || []) {
-    const guid = normalizeGuid(o?.guid);
-    const onlineId = String(o?.online_id || o?.onlineId || "").trim().toLowerCase();
-    const estateId = String(o?.estate_id || o?.estateId || "").trim();
-    if (!guid || !onlineId || !estateId) {
-      throw new ImmoweltError("immowelt_config", `Homepage-Ausschlussliste (${path.basename(file)}): unvollständiger Eintrag.`);
-    }
-    out.push({ guid, onlineId, estateId });
-  }
-  return out;
-}
-
 /** GUIDs explicitly approved for first publication. Missing file = none. */
 export function readListingApprovals(file) {
-  const doc = readJsonFile(file, "Freigabeliste");
+  const doc = readOptionalJsonFile(file, "Freigabeliste");
   if (!doc) return [];
   const out = [];
   for (const o of doc.offers || []) {
